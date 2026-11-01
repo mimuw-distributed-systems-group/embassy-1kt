@@ -7,6 +7,7 @@ use core::task::Poll;
 
 use crate::interrupt::typelevel::Interrupt;
 use crate::{chip::interrupt, driverlib};
+use embassy_futures::block_on;
 use embassy_hal_internal::drop::OnDrop;
 use embassy_hal_internal::{Peri, PeripheralType};
 use embassy_sync::waitqueue::AtomicWaker;
@@ -242,14 +243,6 @@ impl<'a, T: Instance> I2CMaster<'a, T> {
         }
     }
 
-    fn send_stale_stop_blocking(&self) {
-        if let Some(flag) = self.pending_stop.get() {
-            while unsafe { driverlib::I2CMasterBusy(driverlib::I2C0_BASE) } {}
-            self.pending_stop.set(None);
-            Self::stop_unless_arb_lost(flag);
-        }
-    }
-
     async fn send_stale_stop(&self) {
         if let Some(flag) = self.pending_stop.get() {
             self.await_master_completion().await;
@@ -259,47 +252,12 @@ impl<'a, T: Instance> I2CMaster<'a, T> {
         }
     }
 
-    pub fn read_byte_blocking(&mut self, slave_addr: u8, buf: &mut u8) -> MasterResult {
-        if slave_addr > 0x7F {
-            return MasterResult::InvalidAddr;
-        }
-        self.send_stale_stop_blocking();
-        unsafe {
-            // Set the receiving slave address.
-            driverlib::I2CMasterSlaveAddrSet(driverlib::I2C0_BASE, slave_addr, true);
-            // Wait until master controller is not busy.
-            while driverlib::I2CMasterBusy(driverlib::I2C0_BASE) {}
-            // Write 0-111 to MCTRL.
-            driverlib::I2CMasterControl(driverlib::I2C0_BASE, driverlib::I2C_MASTER_CMD_SINGLE_RECEIVE);
-            // Wait until master controller is not busy.
-            while driverlib::I2CMasterBusy(driverlib::I2C0_BASE) {}
-
-            match self.handle_transaction_result() {
-                MasterResult::Ok => *buf = driverlib::I2CMasterDataGet(driverlib::I2C0_BASE) as u8,
-                err => return err,
-            }
-        }
-        MasterResult::Ok
+    pub fn blocking_read_byte(&mut self, slave_addr: u8, buf: &mut u8) -> MasterResult {
+        block_on(self.read_byte(slave_addr, buf))
     }
 
-    pub fn write_byte_blocking(&mut self, slave_addr: u8, buf: u8) -> MasterResult {
-        if slave_addr > 0x7F {
-            return MasterResult::InvalidAddr;
-        }
-        self.send_stale_stop_blocking();
-        unsafe {
-            // Set the receiving slave address.
-            driverlib::I2CMasterSlaveAddrSet(driverlib::I2C0_BASE, slave_addr, false);
-            // Transmit one byte.
-            driverlib::I2CMasterDataPut(driverlib::I2C0_BASE, buf);
-            // Wait until master controller is not busy.
-            while driverlib::I2CMasterBusy(driverlib::I2C0_BASE) {}
-            // Write 0-111 to MCTRL.
-            driverlib::I2CMasterControl(driverlib::I2C0_BASE, driverlib::I2C_MASTER_CMD_SINGLE_SEND);
-            // Wait until master controller is not busy.
-            while driverlib::I2CMasterBusy(driverlib::I2C0_BASE) {}
-            self.handle_transaction_result()
-        }
+    pub fn blocking_write_byte(&mut self, slave_addr: u8, buf: u8) -> MasterResult {
+        block_on(self.write_byte(slave_addr, buf))
     }
 
     pub async fn read_byte(&mut self, slave_addr: u8, buf: &mut u8) -> MasterResult {
@@ -399,55 +357,8 @@ impl<'a, T: Instance> I2CMaster<'a, T> {
         }
     }
 
-    pub fn read_blocking(&mut self, slave_addr: u8, buf: &mut [u8]) -> (usize, MasterResult) {
-        if slave_addr > 0x7F {
-            return (0, MasterResult::InvalidAddr);
-        }
-        self.send_stale_stop_blocking();
-        if buf.is_empty() {
-            return (0, MasterResult::Ok);
-        }
-
-        unsafe {
-            // Set the receiving slave address.
-            driverlib::I2CMasterSlaveAddrSet(driverlib::I2C0_BASE, slave_addr, true);
-            // Wait until master controller is not busy.
-            while driverlib::I2CMasterBusy(driverlib::I2C0_BASE) {}
-            // Write 0-111 (single byte) or 0-1011 (burst start) to MCTRL.
-            driverlib::I2CMasterControl(driverlib::I2C0_BASE, Self::first_recv_cmd(buf.len()));
-            let drop = self.get_drop_guard(driverlib::I2C_MASTER_CMD_BURST_RECEIVE_ERROR_STOP);
-
-            for i in 1usize..buf.len() {
-                // Wait until master controller is not busy.
-                while driverlib::I2CMasterBusy(driverlib::I2C0_BASE) {}
-
-                // The status refers to buf[i - 1].
-                let transaction_result = self.handle_transaction_result();
-                if transaction_result != MasterResult::Ok {
-                    return (i - 1, transaction_result);
-                }
-
-                // Transfer one byte.
-                buf[i - 1] = driverlib::I2CMasterDataGet(driverlib::I2C0_BASE) as u8;
-
-                // Write 0-101 (last byte, NACK) or 0-1001 to MCTRL.
-                driverlib::I2CMasterControl(driverlib::I2C0_BASE, Self::next_recv_cmd(i, buf.len()));
-            }
-            drop.defuse();
-
-            // Wait until master controller is not busy.
-            while driverlib::I2CMasterBusy(driverlib::I2C0_BASE) {}
-
-            let transaction_result = self.handle_transaction_result();
-            if transaction_result != MasterResult::Ok {
-                return (buf.len() - 1, transaction_result);
-            }
-            // Read the last byte.
-            buf[buf.len() - 1] = driverlib::I2CMasterDataGet(driverlib::I2C0_BASE) as u8;
-
-            // Idle
-            (buf.len(), MasterResult::Ok)
-        }
+    pub fn blocking_read(&mut self, slave_addr: u8, buf: &mut [u8]) -> (usize, MasterResult) {
+        block_on(self.read(slave_addr, buf))
     }
 
     /// Tries to write the contents of the buf over I2C, one byte at a time.
@@ -504,53 +415,8 @@ impl<'a, T: Instance> I2CMaster<'a, T> {
     }
 
     // Same as write, but blocking.
-    pub fn write_blocking(&mut self, slave_addr: u8, buf: &[u8]) -> (usize, MasterResult) {
-        if slave_addr > 0x7F {
-            return (0, MasterResult::InvalidAddr);
-        }
-        self.send_stale_stop_blocking();
-        if buf.is_empty() {
-            return (0, MasterResult::Ok);
-        }
-
-        unsafe {
-            // Set the receiving slave address.
-            driverlib::I2CMasterSlaveAddrSet(driverlib::I2C0_BASE, slave_addr, false);
-            // Wait until master controller is not busy.
-            while driverlib::I2CMasterBusy(driverlib::I2C0_BASE) {}
-            // START sends the address followed by MDR, so MDR must hold the first byte.
-            driverlib::I2CMasterDataPut(driverlib::I2C0_BASE, buf[0]);
-            // Write 0-111 (single byte) or 0-011 (burst start) to MCTRL.
-            driverlib::I2CMasterControl(driverlib::I2C0_BASE, Self::first_send_cmd(buf.len()));
-            let drop = self.get_drop_guard(driverlib::I2C_MASTER_CMD_BURST_SEND_ERROR_STOP);
-
-            for i in 1usize..buf.len() {
-                // Wait until master controller is not busy.
-                while driverlib::I2CMasterBusy(driverlib::I2C0_BASE) {}
-
-                // The status refers to buf[i - 1].
-                let transaction_result = self.handle_transaction_result();
-                if transaction_result != MasterResult::Ok {
-                    return (i - 1, transaction_result);
-                }
-
-                // Transfer one byte.
-                driverlib::I2CMasterDataPut(driverlib::I2C0_BASE, buf[i]);
-                // Write 0-101 (last byte) or 0-001 to MCTRL.
-                driverlib::I2CMasterControl(driverlib::I2C0_BASE, Self::next_send_cmd(i, buf.len()));
-            }
-            drop.defuse();
-            // Wait until master controller is not busy.
-            while driverlib::I2CMasterBusy(driverlib::I2C0_BASE) {}
-
-            let transaction_result = self.handle_transaction_result();
-            if transaction_result != MasterResult::Ok {
-                return (buf.len() - 1, transaction_result);
-            }
-
-            // Idle
-            (buf.len(), MasterResult::Ok)
-        }
+    pub fn blocking_write(&mut self, slave_addr: u8, buf: &[u8]) -> (usize, MasterResult) {
+        block_on(self.write(slave_addr, buf))
     }
 }
 
