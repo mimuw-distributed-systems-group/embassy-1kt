@@ -31,31 +31,29 @@ async fn main(_spawner: Spawner) {
     let mut _l = Output::new(p.P_06, Level::High);
     let _debug_print = DebugPrint::new(p.P_28, p.P_29);
 
-    // Enter shutdown (SD) so conversions only run on one-shot requests.
-    // The pointer and the value must go in one transaction; RANGE stays 0 (standard format).
     let _ = i2c_master.write(TMP431A_ADDR, &[CR1_WRITE, 1 << 6]).await;
 
     let mut temp_buffer = [0u8; 3];
     loop {
         Timer::after_millis(1000).await;
-        // Start one-shot request; the data byte is required but its value is ignored.
         let _ = i2c_master
             .write(TMP431A_ADDR, &[ONE_SHOT_REQUEST_WRITE_ADDR, 0x00])
             .await;
         Timer::after_millis(100).await;
-        // Set temperature high byte read address.
-        let _ = i2c_master.write_byte(TMP431A_ADDR, TEMP_READ_ADDR).await;
-        // Read temperature high byte.
-        let mut tmp_byte = 0u8;
-        let _ = i2c_master.read_byte(TMP431A_ADDR, &mut tmp_byte).await;
+        let mut tmp_byte = [0u8; 1];
+        let _ = i2c_master
+            .write_read(TMP431A_ADDR, &[TEMP_READ_ADDR], &mut tmp_byte)
+            .await;
+        //let _ = i2c_master.write(TMP431A_ADDR, &[TEMP_READ_ADDR]);
+        //let _ = i2c_master.read(TMP431A_ADDR, &mut tmp_byte);
 
         temp_buffer.fill(b'0');
         let mut idx = 2;
         loop {
-            let tmp = tmp_byte % 10;
-            tmp_byte /= 10;
+            let tmp = tmp_byte[0] % 10;
+            tmp_byte[0] /= 10;
             temp_buffer[idx] = tmp + b'0';
-            if tmp_byte == 0 {
+            if tmp_byte[0] == 0 {
                 break;
             }
             idx -= 1;

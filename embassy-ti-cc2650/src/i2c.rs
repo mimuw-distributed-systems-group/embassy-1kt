@@ -211,16 +211,16 @@ impl<'a, T: Instance> I2CMaster<'a, T> {
         }
     }
 
-    fn first_send_cmd(len: usize) -> u32 {
-        if len == 1 {
+    fn first_send_cmd(len: usize, is_wr: bool) -> u32 {
+        if len == 1 && !is_wr {
             driverlib::I2C_MASTER_CMD_SINGLE_SEND
         } else {
             driverlib::I2C_MASTER_CMD_BURST_SEND_START
         }
     }
 
-    fn next_send_cmd(i: usize, len: usize) -> u32 {
-        if i == len - 1 {
+    fn next_send_cmd(i: usize, len: usize, is_wr: bool) -> u32 {
+        if i == len - 1 && !is_wr {
             driverlib::I2C_MASTER_CMD_BURST_SEND_FINISH
         } else {
             driverlib::I2C_MASTER_CMD_BURST_SEND_CONT
@@ -249,57 +249,6 @@ impl<'a, T: Instance> I2CMaster<'a, T> {
             // Cleared only after the await, so cancelling here keeps the STOP pending.
             self.pending_stop.set(None);
             Self::stop_unless_arb_lost(flag);
-        }
-    }
-
-    pub fn blocking_read_byte(&mut self, slave_addr: u8, buf: &mut u8) -> MasterResult {
-        block_on(self.read_byte(slave_addr, buf))
-    }
-
-    pub fn blocking_write_byte(&mut self, slave_addr: u8, buf: u8) -> MasterResult {
-        block_on(self.write_byte(slave_addr, buf))
-    }
-
-    pub async fn read_byte(&mut self, slave_addr: u8, buf: &mut u8) -> MasterResult {
-        if slave_addr > 0x7F {
-            return MasterResult::InvalidAddr;
-        }
-        self.send_stale_stop().await;
-        unsafe {
-            // Set the receiving slave address.
-            driverlib::I2CMasterSlaveAddrSet(driverlib::I2C0_BASE, slave_addr, true);
-            // Wait until master controller is not busy.
-            self.await_master_completion().await;
-            // Write 0-111 to MCTRL.
-            driverlib::I2CMasterControl(driverlib::I2C0_BASE, driverlib::I2C_MASTER_CMD_SINGLE_RECEIVE);
-            // Wait until master controller is not busy.
-            self.await_master_completion().await;
-
-            match self.handle_transaction_result() {
-                MasterResult::Ok => *buf = driverlib::I2CMasterDataGet(driverlib::I2C0_BASE) as u8,
-                err => return err,
-            }
-        }
-        MasterResult::Ok
-    }
-
-    pub async fn write_byte(&mut self, slave_addr: u8, buf: u8) -> MasterResult {
-        if slave_addr > 0x7F {
-            return MasterResult::InvalidAddr;
-        }
-        self.send_stale_stop().await;
-        unsafe {
-            // Set the receiving slave address.
-            driverlib::I2CMasterSlaveAddrSet(driverlib::I2C0_BASE, slave_addr, false);
-            // Transmit one byte.
-            driverlib::I2CMasterDataPut(driverlib::I2C0_BASE, buf);
-            // Wait until master controller is not busy.
-            self.await_master_completion().await;
-            // Write 0-111 to MCTRL.
-            driverlib::I2CMasterControl(driverlib::I2C0_BASE, driverlib::I2C_MASTER_CMD_SINGLE_SEND);
-            // Wait until master controller is not busy.
-            self.await_master_completion().await;
-            self.handle_transaction_result()
         }
     }
 
@@ -361,10 +310,7 @@ impl<'a, T: Instance> I2CMaster<'a, T> {
         block_on(self.read(slave_addr, buf))
     }
 
-    /// Tries to write the contents of the buf over I2C, one byte at a time.
-    /// Returns the number of bytes sent, and in case of any errors,
-    /// the error itself.
-    pub async fn write(&mut self, slave_addr: u8, buf: &[u8]) -> (usize, MasterResult) {
+    async fn write_impl(&mut self, slave_addr: u8, buf: &[u8], is_wr: bool) -> (usize, MasterResult) {
         if slave_addr > 0x7F {
             return (0, MasterResult::InvalidAddr);
         }
@@ -381,7 +327,7 @@ impl<'a, T: Instance> I2CMaster<'a, T> {
             // START sends the address followed by MDR, so MDR must hold the first byte.
             driverlib::I2CMasterDataPut(driverlib::I2C0_BASE, buf[0]);
             // Write 0-111 (single byte) or 0-011 (burst start) to MCTRL.
-            driverlib::I2CMasterControl(driverlib::I2C0_BASE, Self::first_send_cmd(buf.len()));
+            driverlib::I2CMasterControl(driverlib::I2C0_BASE, Self::first_send_cmd(buf.len(), is_wr));
             let drop = self.get_drop_guard(driverlib::I2C_MASTER_CMD_BURST_SEND_ERROR_STOP);
 
             for i in 1usize..buf.len() {
@@ -397,7 +343,7 @@ impl<'a, T: Instance> I2CMaster<'a, T> {
                 // Transfer one byte.
                 driverlib::I2CMasterDataPut(driverlib::I2C0_BASE, buf[i]);
                 // Write 0-101 (last byte) or 0-001 to MCTRL.
-                driverlib::I2CMasterControl(driverlib::I2C0_BASE, Self::next_send_cmd(i, buf.len()));
+                driverlib::I2CMasterControl(driverlib::I2C0_BASE, Self::next_send_cmd(i, buf.len(), is_wr));
             }
             drop.defuse();
 
@@ -414,9 +360,35 @@ impl<'a, T: Instance> I2CMaster<'a, T> {
         }
     }
 
-    // Same as write, but blocking.
+    /// Tries to write the contents of the buf over I2C, one byte at a time.
+    /// Returns the number of bytes sent, and in case of any errors,
+    /// the error itself.
+    pub async fn write(&mut self, slave_addr: u8, buf: &[u8]) -> (usize, MasterResult) {
+        self.write_impl(slave_addr, buf, false).await
+    }
+
+    /// Same as write, but blocking.
     pub fn blocking_write(&mut self, slave_addr: u8, buf: &[u8]) -> (usize, MasterResult) {
-        block_on(self.write(slave_addr, buf))
+        block_on(self.write_impl(slave_addr, buf, false))
+    }
+
+    /// Will first write, and then read a message without sending a STOP signal in between.
+    pub async fn write_read(&mut self, slave_addr: u8, write_buf: &[u8], read_buf: &mut [u8]) -> (usize, MasterResult) {
+        let write_res = self.write_impl(slave_addr, write_buf, true).await;
+        if write_res.1 != MasterResult::Ok {
+            return write_res;
+        }
+        self.read(slave_addr, read_buf).await
+    }
+
+    /// Same as write_read, but blocking.
+    pub fn write_read_blocking(
+        &mut self,
+        slave_addr: u8,
+        write_buf: &[u8],
+        read_buf: &mut [u8],
+    ) -> (usize, MasterResult) {
+        block_on(self.write_read(slave_addr, write_buf, read_buf))
     }
 }
 
