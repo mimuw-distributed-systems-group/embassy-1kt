@@ -20,7 +20,7 @@ pub(crate) fn deadline_out_of_range(curr_secs: u32, new_secs: u32) -> bool {
     new_secs.wrapping_sub(curr_secs) >= 0x10000 || (curr_secs & 0xFFFF) > (new_secs & 0xFFFF)
 }
 
-#[cfg(feature = "time-driver")]
+//#[cfg(feature = "time-driver")]
 mod driver {
     use core::cell::Cell;
     use core::cell::RefCell;
@@ -75,6 +75,8 @@ mod driver {
 
                 rtc().SEC().write(|w| w.set_VALUE(0));
                 rtc().SUBSEC().write(|w| w.set_VALUE(0));
+                // RFC needs this to synchronize its RAT with RTC.
+                rtc().CTL().modify(|w| w.set_RTC_UPD_EN(true));
 
                 driverlib::AONRTCEnable();
 

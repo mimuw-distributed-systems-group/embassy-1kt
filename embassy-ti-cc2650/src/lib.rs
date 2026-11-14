@@ -14,6 +14,7 @@ pub mod driverlib;
 pub mod gpio;
 pub mod gpt;
 pub mod i2c;
+pub mod ieee802154;
 pub mod prcm;
 pub mod rtc;
 #[cfg(feature = "debug-print")]
@@ -79,9 +80,9 @@ pub fn init() -> Peripherals {
 
     prcm.rfc_modesel_configure();
 
-    prcm.enable_domains(prcm::PowerDomains::empty().peripherals().serial());
+    prcm.enable_domains(prcm::PowerDomains::empty().peripherals().serial().rfc());
 
-    prcm.enable_clocks(prcm::Clocks::empty().gpio().uart().gpt().dma().crypto().i2c());
+    prcm.enable_clocks(prcm::Clocks::empty().gpio().uart().gpt().dma().crypto().i2c().rfc());
 
     #[cfg(feature = "time-driver")]
     time_driver::init();

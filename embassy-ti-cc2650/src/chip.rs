@@ -12,6 +12,7 @@ embassy_hal_internal::peripherals! {
     AON_RTC,
     GPT0,
     I2C,
+    RADIO,
 
     P_00,
     P_01,
@@ -89,4 +90,4 @@ impl_pin!(P_29, 29);
 impl_pin!(P_30, 30);
 impl_pin!(P_31, 31);
 
-embassy_hal_internal::interrupt_mod!(UART0, AON_RTC, GPT0A, UDMA, I2C);
+embassy_hal_internal::interrupt_mod!(UART0, AON_RTC, GPT0A, UDMA, I2C, RFC_PE0, RFC_PE1, RFC, RFC_CA);

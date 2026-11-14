@@ -162,6 +162,8 @@ impl<'a, T: Instance> Rtc<'a, T> {
 
             r.SEC().write(|w| w.set_VALUE(0));
             r.SUBSEC().write(|w| w.set_VALUE(0));
+            // RFC needs this to synchronize its RAT with RTC.
+            r.CTL().modify(|w| w.set_RTC_UPD_EN(true));
 
             driverlib::AONRTCEnable();
 
