@@ -1,6 +1,7 @@
 use crate::gpio::impl_pin;
 use crate::gpt::impl_gpt;
 use crate::i2c::impl_i2c;
+use crate::ieee802154::impl_rfc;
 #[cfg(not(feature = "time-driver"))]
 use crate::rtc::impl_rtc;
 use crate::uart::impl_uart;
@@ -56,6 +57,8 @@ impl_rtc!(AON_RTC, AON_RTC, AON_RTC);
 impl_gpt!(GPT0, GPT0, GPT0A);
 
 impl_i2c!(I2C, I2C0, I2C);
+
+impl_rfc!(RADIO, RFC_DBELL);
 
 impl_pin!(P_00, 0);
 impl_pin!(P_01, 1);

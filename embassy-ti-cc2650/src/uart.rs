@@ -14,8 +14,8 @@
 //!   easy, as the receiver already handles the message discovery.
 
 use crate::chip::interrupt;
+use crate::chip::interrupt::typelevel::Interrupt;
 use crate::driverlib;
-use crate::interrupt::typelevel::Interrupt;
 use crate::pac;
 use crate::pac::UART0::vals;
 use crate::udma::UDMA;

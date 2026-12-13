@@ -13,6 +13,8 @@ embassy-ti-cc2650 = { version = "0.1.0", path = "../../embassy-ti-cc2650", featu
 # In the future, this should probably be removed in favor of the custom handlers.
 panic-probe = { version = "1.0.0" }
 static_cell = "2.1.1"
+xarxa = { git = "https://github.com/embassy-rs/xarxa", rev = "af7342391a78692312cff94a826e9ea52dfea72f", default-features = false, features = ["async", "medium-ieee802154"] }
+
 
 [package.metadata.embassy]
 build = [

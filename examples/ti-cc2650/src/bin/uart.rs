@@ -6,7 +6,7 @@ use embassy_ti_cc2650::chip::peripherals;
 use embassy_ti_cc2650::uart::{Config, UartFull, UartFullLineReceiver, UartFullRxReceiver, UartFullRxRunner};
 use embassy_ti_cc2650::{bind_interrupts, uart};
 use panic_probe as _;
-use static_cell::StaticCell;
+use static_cell::ConstStaticCell;
 
 bind_interrupts!(struct Irqs {
     UART0 => uart::InterruptHandler<peripherals::UART0>;
@@ -27,8 +27,8 @@ async fn main(spawner: Spawner) {
     let mut config = Config::default();
     config.baudrate = BAUDRATE;
 
-    static COMM_BUF: StaticCell<[u16; UART_COMM_BUF_SIZE]> = StaticCell::new();
-    let comm_buf = COMM_BUF.init([0u16; UART_COMM_BUF_SIZE]);
+    static COMM_BUF: ConstStaticCell<[u16; UART_COMM_BUF_SIZE]> = ConstStaticCell::new([1u16; UART_COMM_BUF_SIZE]);
+    let comm_buf = COMM_BUF.take();
 
     let (uart, rx_end) = UartFull::new(p.UART0, config, comm_buf, Irqs);
     let mut uart_receiver = UartFullLineReceiver::new(rx_end);
