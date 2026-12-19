@@ -3,12 +3,12 @@
 use core::cell::Cell;
 use core::future::poll_fn;
 use core::marker::PhantomData;
+use core::mem::DropGuard;
 use core::task::Poll;
 
 use crate::interrupt::typelevel::Interrupt;
 use crate::{chip::interrupt, driverlib};
 use embassy_futures::block_on;
-use embassy_hal_internal::drop::OnDrop;
 use embassy_hal_internal::{Peri, PeripheralType};
 use embassy_sync::waitqueue::AtomicWaker;
 use ti_cc2650_pac::I2C0::vals;
@@ -190,8 +190,8 @@ impl<'a, T: Instance> I2CMaster<'a, T> {
         }
     }
 
-    fn get_drop_guard(&self, flag: u32) -> OnDrop<impl FnOnce() + '_> {
-        OnDrop::new(move || {
+    fn get_drop_guard(&self, flag: u32) -> DropGuard<(), impl FnOnce(()) + '_> {
+        DropGuard::new((), move |()| {
             // Can't wait for BUSY in Drop, so defer the STOP to the next operation.
             if unsafe { driverlib::I2CMasterBusy(driverlib::I2C0_BASE) } {
                 self.pending_stop.set(Some(flag));
@@ -289,7 +289,7 @@ impl<'a, T: Instance> I2CMaster<'a, T> {
                 // Write 0-101 (last byte, NACK) or 0-1001 to MCTRL.
                 driverlib::I2CMasterControl(driverlib::I2C0_BASE, Self::next_recv_cmd(i, buf.len()));
             }
-            drop.defuse();
+            DropGuard::dismiss(drop);
 
             // Wait until master controller is not busy.
             self.await_master_completion().await;
@@ -345,7 +345,7 @@ impl<'a, T: Instance> I2CMaster<'a, T> {
                 // Write 0-101 (last byte) or 0-001 to MCTRL.
                 driverlib::I2CMasterControl(driverlib::I2C0_BASE, Self::next_send_cmd(i, buf.len(), is_wr));
             }
-            drop.defuse();
+            DropGuard::dismiss(drop);
 
             // Wait until master controller is not busy.
             self.await_master_completion().await;
