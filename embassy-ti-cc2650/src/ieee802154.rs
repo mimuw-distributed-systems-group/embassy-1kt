@@ -13,7 +13,7 @@ use embassy_hal_internal::PeripheralType;
 use embassy_sync::waitqueue::AtomicWaker;
 use static_cell::ConstStaticCell;
 use static_cell::StaticCell;
-use xarxa::driver::PacketBuf;
+use xarxa::driver::DriverBuf;
 use xarxa::wire::Ieee802154Address;
 use xarxa::wire::Ieee802154FrameType;
 use xarxa::wire::Ieee802154FrameVersion;
@@ -754,7 +754,7 @@ impl<'a> Radio<'a> {
         .await;
     }
 
-    pub(crate) async fn receive_packet(&mut self, packet: &mut PacketBuf) {
+    pub(crate) async fn receive_packet(&mut self, packet: &mut DriverBuf) {
         unsafe {
             let queue_data = &(*RX_QUEUE_DATA.get())[self.next_buf_to_recv];
             self.next_buf_to_recv = (self.next_buf_to_recv + 1) % MSG_COUNT;
@@ -768,7 +768,7 @@ impl<'a> Radio<'a> {
                 self.await_cmd_ack().await;
                 // Immediate command so here it should be done.
             }
-            // logic to cast buf to PacketBuf
+            // logic to cast buf to DriverBuf
         }
     }
 

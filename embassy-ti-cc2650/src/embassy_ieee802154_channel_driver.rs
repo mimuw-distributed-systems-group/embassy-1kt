@@ -9,7 +9,6 @@ use crate::{
 use embassy_futures::select::{Either, select};
 use embassy_hal_internal::Peri;
 use embassy_net_driver_channel::{self as ch};
-use xarxa::driver::PacketBuf;
 
 /// embassy-net device for the driver.
 pub type Device<'d> = embassy_net_driver_channel::Device<'d>;
@@ -51,7 +50,7 @@ impl<'a> Runner<'a> {
             {
                 Either::First(()) => {
                     // a packet is ready to be received!
-                    let mut buf = PacketBuf::try_new().unwrap();
+                    let mut buf = rx_chan.rx_buf().await;
                     let n = receive_packet(&mut buf).await;
                     buf.set_len(n);
                     rx_chan.rx(buf).await;
