@@ -23,10 +23,10 @@ use crate::udma::UDMA;
 use core::future;
 use core::future::poll_fn;
 use core::marker::PhantomData;
+use core::mem::DropGuard;
 use core::sync::atomic::{Ordering, compiler_fence};
 use core::task::Poll;
 use core::usize;
-use embassy_hal_internal::drop::OnDrop;
 use embassy_hal_internal::{Peri, PeripheralType};
 use embassy_sync::blocking_mutex::raw::NoopRawMutex;
 use embassy_sync::waitqueue::AtomicWaker;
@@ -385,7 +385,7 @@ impl<T: Instance> UartFullTx<T> {
         // Cancellation-safety: write() waits until
         // uDMA transfer finishes. If the future is cancelled
         // mid-execution, the drop will "fire".
-        let drop = OnDrop::new(move || {
+        let drop = DropGuard::new((), move |()| {
             UDMA.uart_disable_tx();
             UART.dmactl.modify(|_r, w| w.txdmae().clear_bit());
             UDMA.uart_request_done_tx_clear();
@@ -418,7 +418,7 @@ impl<T: Instance> UartFullTx<T> {
 
         UDMA.uart_request_done_tx_clear();
         UDMA.uart_request_done_tx_unmask();
-        drop.defuse();
+        DropGuard::dismiss(drop);
         result
     }
 
