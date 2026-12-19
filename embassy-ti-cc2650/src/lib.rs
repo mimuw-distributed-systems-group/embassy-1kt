@@ -10,7 +10,10 @@ mod ccfg;
 pub mod chip;
 pub mod driverlib;
 pub mod gpio;
+pub mod gpt;
 pub mod prcm;
+pub mod rtc;
+mod time_driver;
 pub mod uart;
 pub mod udma;
 
@@ -67,13 +70,14 @@ macro_rules! define_peri {
             use super::paste;
             use core::ops::Deref;
 
+            #[allow(non_camel_case_types)]
             pub(super) struct $name(*const pac::$pac_peri::RegisterBlock);
             unsafe impl Send for $name {}
             unsafe impl Sync for $name {}
 
             paste! {
 const [<$name:upper _REGISTER_BLOCK_ADDR>]: usize = $addr;
-                pub(super) static [<$name:upper>]: $name = $name([<$name:upper _REGISTER_BLOCK_ADDR>] as *const _);
+                pub(super) static [<$name:snake:upper>]: $name = $name([<$name:upper _REGISTER_BLOCK_ADDR>] as *const _);
             }
 
             impl Deref for $name {
@@ -89,7 +93,7 @@ const [<$name:upper _REGISTER_BLOCK_ADDR>]: usize = $addr;
                 }
             }
         }
-        paste! { use internals::[<$name:upper>]; }
+        paste! { use internals::[<$name:snake:upper>]; }
     };
 }
 pub(crate) use define_peri;
@@ -106,6 +110,9 @@ pub fn init() -> Peripherals {
     prcm.enable_domains(prcm::PowerDomains::empty().peripherals().serial());
 
     prcm.enable_clocks(prcm::Clocks::empty().gpio().uart().gpt().dma().crypto().i2c());
+
+    #[cfg(feature = "time-driver")]
+    time_driver::init();
 
     Peripherals::take()
 }
