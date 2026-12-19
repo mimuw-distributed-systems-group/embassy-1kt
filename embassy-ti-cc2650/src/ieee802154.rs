@@ -1,15 +1,19 @@
 use crate::chip::interrupt::typelevel::Interrupt;
 use core::cell::UnsafeCell;
+use core::future::poll_fn;
 use core::marker::PhantomData;
 use core::mem::MaybeUninit;
 use core::ptr::read_volatile;
 use core::sync::atomic::AtomicU16;
 use core::sync::atomic::Ordering;
+use core::sync::atomic::compiler_fence;
+use core::task::Poll;
 use embassy_hal_internal::Peri;
 use embassy_hal_internal::PeripheralType;
 use embassy_sync::waitqueue::AtomicWaker;
 use static_cell::ConstStaticCell;
 use static_cell::StaticCell;
+use xarxa::driver::PacketBuf;
 use xarxa::wire::Ieee802154Address;
 use xarxa::wire::Ieee802154FrameType;
 use xarxa::wire::Ieee802154FrameVersion;
@@ -46,9 +50,9 @@ impl interrupt::typelevel::Handler<interrupt::typelevel::RFC_PE0> for CPE0Interr
         let s = RADIO::state();
         let rx_irqs = unsafe { driverlib::RFCCpeIntGetAndClear(RX_IRQS) };
         if rx_irqs & driverlib::IRQ_RX_ENTRY_DONE != 0 {
-            let curr_queue_size = s.queue_size.load(Ordering::SeqCst);
-            if curr_queue_size < MSG_COUNT as u16 {
-                s.queue_size.store(curr_queue_size + 1, Ordering::SeqCst);
+            s.queue_size += 1;
+            if s.queue_size == MSG_COUNT as u16 {
+                s.rx_queue_full = true;
             }
             s.waker.wake();
         }
@@ -73,22 +77,30 @@ impl interrupt::typelevel::Handler<interrupt::typelevel::RFC> for HWInterruptHan
 
 impl interrupt::typelevel::Handler<interrupt::typelevel::RFC_CA> for CAInterruptHandler<RADIO> {
     unsafe fn on_interrupt() {
+        let s = RADIO::state();
         unsafe {
             driverlib::RFCAckIntClear();
         };
+        s.cmd_ack_waker.wake();
     }
 }
 
 pub(crate) struct State {
-    pub(crate) waker: AtomicWaker,
-    pub(crate) queue_size: AtomicU16,
+    pub(crate) foreground_waker: AtomicWaker,
+    pub(crate) background_waker: AtomicWaker,
+    pub(crate) cmd_ack_waker: AtomicWaker,
+    pub(crate) queue_size: u16,
+    pub(crate) rx_queue_full: bool,
 }
 
 impl State {
     pub(crate) const fn new() -> Self {
         Self {
-            waker: AtomicWaker::new(),
-            queue_size: AtomicU16::new(0),
+            foreground_waker: AtomicWaker::new(),
+            background_waker: AtomicWaker::new(),
+            cmd_ack_waker: AtomicWaker::new(),
+            queue_size: 0,
+            rx_queue_full: false,
         }
     }
 }
@@ -111,6 +123,25 @@ macro_rules! impl_rfc {
         }
         impl crate::ieee802154::Instance for peripherals::$type {}
     };
+}
+
+#[derive(Clone, Copy)]
+pub struct MacConfig {
+    pub channel: u8,
+    pub pan: u16,
+    pub addr_short: u16,
+    pub addr_long: u64,
+}
+
+impl Default for MacConfig {
+    fn default() -> Self {
+        Self {
+            channel: Default::default(),
+            pan: Default::default(),
+            addr_short: Default::default(),
+            addr_long: Default::default(),
+        }
+    }
 }
 
 pub(crate) struct SyncUnsafeCell<T: ?Sized> {
@@ -325,10 +356,7 @@ impl driverlib::rfc_CMD_IEEE_TX_s {
 /// This is Radio Operation Command.
 impl driverlib::rfc_CMD_IEEE_RX_s {
     pub(crate) fn new(
-        channel: u8,
-        pan: u16,
-        addr: u16,
-        addr_long: u64,
+        mac_config: MacConfig,
         rx_queue: *mut driverlib::dataQueue_t,
         rx_result: *mut driverlib::rfc_ieeeRxOutput_s,
     ) -> Self {
@@ -350,7 +378,7 @@ impl driverlib::rfc_CMD_IEEE_RX_s {
                 _bitfield_1: driverlib::rfc_CMD_IEEE_RX_s__bindgen_ty_2::new_bitfield_1(driverlib::COND_NEVER as u8, 0),
                 ..Default::default()
             },
-            channel,
+            channel: mac_config.channel,
             rxConfig: driverlib::rfc_CMD_IEEE_RX_s__bindgen_ty_3 {
                 _bitfield_1: driverlib::rfc_CMD_IEEE_RX_s__bindgen_ty_3::new_bitfield_1(0, 0, 1, 0, 0, 0, 0, 0),
                 //_bitfield_1: driverlib::rfc_CMD_IEEE_RX_s__bindgen_ty_3::new_bitfield_1(1, 0, 1, 0, 0, 0, 0, 0),
@@ -378,9 +406,9 @@ impl driverlib::rfc_CMD_IEEE_RX_s {
             numShortEntries: 0,
             pExtEntryList: core::ptr::null_mut(),
             pShortEntryList: core::ptr::null_mut(),
-            localExtAddr: addr_long,
-            localShortAddr: addr,
-            localPanID: pan,
+            localExtAddr: mac_config.addr_long,
+            localShortAddr: mac_config.addr_short,
+            localPanID: mac_config.pan,
             __dummy1: 0,
             __dummy2: 0,
             endTrigger: driverlib::rfc_CMD_IEEE_RX_s__bindgen_ty_7 {
@@ -417,6 +445,17 @@ impl driverlib::rfc_dataEntryPointer_s {
     }
 }
 
+/// This is immediate command
+impl driverlib::rfc_CMD_CLEAR_RX_s {
+    pub(crate) fn new(rx_queue: *mut driverlib::dataQueue_t) -> Self {
+        Self {
+            commandNo: driverlib::CMD_CLEAR_RX as u16,
+            __dummy0: 0,
+            pQueue: rx_queue,
+        }
+    }
+}
+
 const fn direct_command(cmd_id: u32) -> u32 {
     (cmd_id << 16) | 1
 }
@@ -432,28 +471,11 @@ const RF_CORE_RADIO_OP_STATUS_ACTIVE: u32 = 0x0002;
 const RF_CORE_RADIO_OP_MASKED_STATUS_DONE_OK: u32 = 0x0400;
 const RF_CMD0: u32 = 0x0607;
 
-const ENABLED_RADIO_IRQS: u32 = //driverlib::IRQ_COMMAND_DONE
-    //| driverlib::IRQ_LAST_COMMAND_DONE
-    //driverlib::IRQ_FG_COMMAND_DONE
-    // | driverlib::IRQ_LAST_FG_COMMAND_DONE
-    /* | driverlib::IRQ_TX_DONE
-    | driverlib::IRQ_TX_ACK
-    | driverlib::IRQ_TX_CTRL
-    | driverlib::IRQ_TX_CTRL_ACK
-    | driverlib::IRQ_TX_ENTRY_DONE
-    | driverlib::IRQ_TX_BUFFER_CHANGED*/
-    driverlib::IRQ_RX_ENTRY_DONE | driverlib::IRQ_INTERNAL_ERROR;
+const ENABLED_RADIO_IRQS: u32 = driverlib::IRQ_RX_ENTRY_DONE | driverlib::IRQ_INTERNAL_ERROR | driverlib::IRQ_TX_DONE;
 
 const RX_IRQS: u32 = driverlib::IRQ_RX_ENTRY_DONE | driverlib::IRQ_INTERNAL_ERROR;
 
-const TX_IRQS: u32 = driverlib::IRQ_FG_COMMAND_DONE
-    | driverlib::IRQ_LAST_FG_COMMAND_DONE
-    | driverlib::IRQ_TX_DONE
-    | driverlib::IRQ_TX_ACK
-    | driverlib::IRQ_TX_CTRL
-    | driverlib::IRQ_TX_CTRL_ACK
-    | driverlib::IRQ_TX_ENTRY_DONE
-    | driverlib::IRQ_TX_BUFFER_CHANGED;
+const TX_IRQS: u32 = driverlib::IRQ_TX_DONE;
 
 #[derive(Debug)]
 pub enum Error {
@@ -485,8 +507,20 @@ fn get_cmdsta_error(cmdsta: u32) -> Error {
     }
 }
 
+#[derive(Clone, Copy)]
+struct QueueEntryData<const SIZE: usize> {
+    data: [u8; SIZE],
+}
+
+impl<const SIZE: usize> QueueEntryData<SIZE> {
+    const fn new() -> Self {
+        Self { data: [0u8; SIZE] }
+    }
+}
+
+// TODO: make nice structures like nrf
 const MSG_COUNT: usize = 5;
-const MSG_BUFFER_SIZE: usize = 127;
+pub const MSG_BUFFER_SIZE: usize = 127;
 
 static RX_QUEUE: SyncUnsafeCell<[MaybeUninit<driverlib::rfc_dataEntryPointer_s>; MSG_COUNT]> =
     SyncUnsafeCell::new([MaybeUninit::zeroed(); MSG_COUNT]);
@@ -494,26 +528,35 @@ static RX_QUEUE: SyncUnsafeCell<[MaybeUninit<driverlib::rfc_dataEntryPointer_s>;
 //static RX_QUEUE: SyncUnsafeCell<[u8; MSG_COUNT * ENTRY_POINTER_SIZE]> =
 //    SyncUnsafeCell::new([0u8; MSG_COUNT * ENTRY_POINTER_SIZE]);
 
-static RX_QUEUE_DATA: SyncUnsafeCell<[u8; MSG_COUNT * MSG_BUFFER_SIZE]> =
-    SyncUnsafeCell::new([0u8; MSG_COUNT * MSG_BUFFER_SIZE]);
+static RX_QUEUE_DATA: SyncUnsafeCell<[QueueEntryData<MSG_BUFFER_SIZE>; MSG_COUNT]> =
+    SyncUnsafeCell::new([QueueEntryData::new(); MSG_COUNT]);
 
-static TX_BUFF: ConstStaticCell<[u8; 125]> = ConstStaticCell::new([0u8; 125]);
+static TX_BUF: ConstStaticCell<[u8; 127]> = ConstStaticCell::new([0u8; 127]);
 
 pub struct Radio<'a> {
     queue: &'static UnsafeCell<driverlib::dataQueue_t>,
     rx_status: &'static UnsafeCell<driverlib::rfc_ieeeRxOutput_s>,
     rx_cmd_buf: UnsafeCell<driverlib::rfc_CMD_IEEE_RX_s>,
-    tx_buf: &'static mut [u8; 125],
+    tx_buf: &'static mut [u8; 127],
     state: &'static State,
-    channel: u8,
-    pan: u16,
-    addr_short: u16,
-    addr_long: u64,
+    mac_config: MacConfig,
+    next_buf_to_recv: usize,
     _p: PhantomData<&'a ()>,
 }
 
 impl<'a> Radio<'a> {
-    fn rf_core_powerup() -> u32 {
+    async fn await_cmd_ack(&self) {
+        let _ = poll_fn(|cx| {
+            self.state.cmd_ack_waker.register(cx.waker());
+            if pac::RFC_DBELL.CMDR().read().0 != 0 {
+                return Poll::Pending;
+            }
+            Poll::Ready(())
+        })
+        .await;
+    }
+
+    async fn rf_core_powerup(&self) -> Result<(), Error> {
         unsafe {
             // Disable and clear all CPE interrupt sources.
             driverlib::RFCCpeIntDisable(0xFFFFFFFF);
@@ -546,28 +589,22 @@ impl<'a> Radio<'a> {
             });
 
             // Ping Radio to see if it works.
-            Radio::rf_ping()
+            self.rf_ping().await
         }
     }
 
-    fn rf_core_rat_powerup() -> bool {
+    async fn rf_core_rat_powerup(&self) -> Result<(), Error> {
         let mut powerup_cmd = driverlib::rfc_CMD_SYNC_START_RAT_t::new();
-        while pac::RFC_DBELL.CMDR().read().0 != 0 {}
-        unsafe {
-            driverlib::RFCAckIntClear();
-        };
+        self.await_cmd_ack().await;
         unsafe {
             if !driverlib::PRCMRfReady() {
-                return false;
+                return Err(Error::ContextError);
             }
         }
         pac::RFC_DBELL
             .CMDR()
             .write(|w| w.set_CMD((&raw mut powerup_cmd) as u32));
-        while pac::RFC_DBELL.CMDR().read().0 != 0 {}
-        unsafe {
-            driverlib::RFCAckIntClear();
-        };
+        self.await_cmd_ack().await;
         unsafe {
             while read_volatile(&raw const powerup_cmd.status) as u32 & RF_CORE_RADIO_OP_MASKED_STATUS
                 != RF_CORE_RADIO_OP_MASKED_STATUS_DONE
@@ -575,23 +612,24 @@ impl<'a> Radio<'a> {
                 driverlib::RFCAckIntClear();
             }
         }
-        powerup_cmd.status as u32 & RF_CORE_RADIO_OP_MASKED_STATUS == RF_CORE_RADIO_OP_MASKED_STATUS_DONE_OK
+        if powerup_cmd.status as u32 & RF_CORE_RADIO_OP_MASKED_STATUS != RF_CORE_RADIO_OP_MASKED_STATUS_DONE_OK {
+            return Err(Error::ContextError);
+        }
+        Ok(())
     }
 
-    fn rf_ping() -> u32 {
+    async fn rf_ping(&self) -> Result<(), Error> {
         let cmd = direct_command(driverlib::CMD_PING);
-        // Wait for the CMDR to be ready.
-        while pac::RFC_DBELL.CMDR().read().0 != 0 {}
-        unsafe {
-            driverlib::RFCAckIntClear();
-        };
+        self.await_cmd_ack().await;
         pac::RFC_DBELL.CMDR().write(|w| w.set_CMD(cmd));
+        self.await_cmd_ack().await;
         // Wait for the ping to be processed.
-        while pac::RFC_DBELL.CMDR().read().0 != 0 {}
-        unsafe {
-            driverlib::RFCAckIntClear();
-        };
-        get_cmdsta_val(pac::RFC_DBELL.CMDSTA().read().STAT())
+        self.await_cmd_ack().await;
+        let cmdsta = get_cmdsta_val(pac::RFC_DBELL.CMDSTA().read().STAT());
+        if cmdsta != driverlib::CMDSTA_Done {
+            return Err(get_cmdsta_error(cmdsta));
+        }
+        Ok(())
     }
 
     fn setup_interrupts() {
@@ -608,17 +646,11 @@ impl<'a> Radio<'a> {
         };
     }
 
-    fn setup_radio() -> bool {
+    async fn setup_radio(&self) -> Result<(), Error> {
         let mut setup_cmd = driverlib::rfc_CMD_RADIO_SETUP_t::new(OUTPUT_POWER[0].tx_power);
-        while pac::RFC_DBELL.CMDR().read().0 != 0 {}
-        unsafe {
-            driverlib::RFCAckIntClear();
-        };
+        self.await_cmd_ack().await;
         pac::RFC_DBELL.CMDR().write(|w| w.set_CMD((&raw mut setup_cmd) as u32));
-        while pac::RFC_DBELL.CMDR().read().0 != 0 {}
-        unsafe {
-            driverlib::RFCAckIntClear();
-        };
+        self.await_cmd_ack().await;
         unsafe {
             while read_volatile(&raw const setup_cmd.status) as u32 & RF_CORE_RADIO_OP_MASKED_STATUS
                 != RF_CORE_RADIO_OP_MASKED_STATUS_DONE
@@ -626,7 +658,10 @@ impl<'a> Radio<'a> {
                 driverlib::RFCAckIntClear();
             }
         }
-        setup_cmd.status as u32 & RF_CORE_RADIO_OP_MASKED_STATUS == RF_CORE_RADIO_OP_MASKED_STATUS_DONE_OK
+        if setup_cmd.status as u32 & RF_CORE_RADIO_OP_MASKED_STATUS != RF_CORE_RADIO_OP_MASKED_STATUS_DONE_OK {
+            return Err(Error::ContextError);
+        }
+        Ok(())
     }
 
     fn init_data_entries() {
@@ -642,11 +677,8 @@ impl<'a> Radio<'a> {
         }
     }
 
-    pub fn new(
-        channel: u8,
-        pan: u16,
-        addr_short: u16,
-        addr_long: u64,
+    pub async fn new(
+        mac_config: MacConfig,
         _radio: Peri<'a, RADIO>,
         _irq: impl interrupt::typelevel::Binding<interrupt::typelevel::RFC_PE0, CPE0InterruptHandler<RADIO>>
         + interrupt::typelevel::Binding<interrupt::typelevel::RFC_PE1, CPE1InterruptHandler<RADIO>>
@@ -665,19 +697,6 @@ impl<'a> Radio<'a> {
             driverlib::OSCHF_TurnOnXosc();
             while !driverlib::OSCHF_AttemptToSwitchToXosc() {}
         };
-        let cmdsta = Radio::rf_core_powerup();
-        if cmdsta != driverlib::CMDSTA_Done {
-            return Err(get_cmdsta_error(cmdsta));
-        }
-        if !Radio::rf_core_rat_powerup() {
-            return Err(Error::ContextError);
-        }
-
-        Radio::setup_interrupts();
-
-        if !Radio::setup_radio() {
-            return Err(Error::ContextError);
-        }
 
         Self::init_data_entries();
 
@@ -689,40 +708,33 @@ impl<'a> Radio<'a> {
         static RX_STATUS: StaticCell<UnsafeCell<driverlib::rfc_ieeeRxOutput_s>> = StaticCell::new();
         let rx_status_ref = RX_STATUS.init(UnsafeCell::new(driverlib::rfc_ieeeRxOutput_s::default()));
 
-        let rx_cmd = driverlib::rfc_CMD_IEEE_RX_s::new(
-            channel,
-            pan,
-            addr_short,
-            addr_long,
-            queue_ref.get(),
-            rx_status_ref.get(),
-        );
-        Ok(Self {
+        let rx_cmd = driverlib::rfc_CMD_IEEE_RX_s::new(mac_config, queue_ref.get(), rx_status_ref.get());
+        let radio = Radio {
             queue: queue_ref,
             rx_status: rx_status_ref,
             rx_cmd_buf: UnsafeCell::new(rx_cmd),
-            tx_buf: TX_BUFF.take(),
+            tx_buf: TX_BUF.take(),
             state: RADIO::state(),
-            channel,
-            pan,
-            addr_short,
-            addr_long,
+            mac_config,
+            next_buf_to_recv: 0,
             _p: PhantomData,
-        })
+        };
+
+        radio.rf_core_powerup().await?;
+        radio.rf_core_rat_powerup().await?;
+
+        Radio::setup_interrupts();
+
+        radio.setup_radio().await?;
+        Ok(radio)
     }
 
-    pub fn rx(&mut self) {
-        while pac::RFC_DBELL.CMDR().read().0 != 0 {}
-        unsafe {
-            driverlib::RFCAckIntClear();
-        };
+    async fn start_rx(&mut self) {
+        self.await_cmd_ack().await;
         pac::RFC_DBELL
             .CMDR()
             .write(|w| w.set_CMD((self.rx_cmd_buf.get()) as u32));
-        while pac::RFC_DBELL.CMDR().read().0 != 0 {}
-        unsafe {
-            driverlib::RFCAckIntClear();
-        };
+        self.await_cmd_ack().await;
         unsafe {
             while read_volatile(&raw const (*self.rx_cmd_buf.get()).status) as u32 != RF_CORE_RADIO_OP_STATUS_ACTIVE {
                 driverlib::RFCAckIntClear();
@@ -730,7 +742,37 @@ impl<'a> Radio<'a> {
         }
     }
 
-    pub fn tx(&mut self, data: &[u8], dest_pan: Ieee802154Pan, dest_addr: Ieee802154Address) -> bool {
+    pub(crate) async fn wait_for_packet(&mut self) {
+        let _ = poll_fn(|cx| {
+            self.state.background_waker.register(cx.waker());
+            let queue_size = self.state.queue_size;
+            if queue_size == 0 {
+                return Poll::Pending;
+            }
+            Poll::Ready(())
+        })
+        .await;
+    }
+
+    pub(crate) async fn receive_packet(&mut self, packet: &mut PacketBuf) {
+        unsafe {
+            let queue_data = &(*RX_QUEUE_DATA.get())[self.next_buf_to_recv];
+            self.next_buf_to_recv = (self.next_buf_to_recv + 1) % MSG_COUNT;
+            self.state.queue_size -= 1;
+            if self.state.queue_size == 0 && self.state.rx_queue_full {
+                self.state.rx_queue_full = false;
+                compiler_fence(Ordering::SeqCst);
+                let mut clear_cmd = driverlib::rfc_CMD_CLEAR_RX_s::new(self.queue.get());
+                self.await_cmd_ack().await;
+                pac::RFC_DBELL.CMDR().write(|w| w.set_CMD((&raw mut clear_cmd) as u32));
+                self.await_cmd_ack().await;
+                // Immediate command so here it should be done.
+            }
+            // logic to cast buf to PacketBuf
+        }
+    }
+
+    pub async fn tx(&mut self, data: &[u8], dest_pan: Ieee802154Pan, dest_addr: Ieee802154Address) -> bool {
         let mac_header = Ieee802154Repr {
             frame_type: Ieee802154FrameType::Data,
             security_enabled: false,
@@ -741,23 +783,17 @@ impl<'a> Radio<'a> {
             frame_version: Ieee802154FrameVersion::Ieee802154,
             dst_pan_id: Some(dest_pan),
             dst_addr: Some(dest_addr),
-            src_pan_id: Some(Ieee802154Pan(self.pan)),
-            src_addr: Some(Ieee802154Address::Extended(self.addr_long.to_le_bytes())),
+            src_pan_id: Some(Ieee802154Pan(self.mac_config.pan)),
+            src_addr: Some(Ieee802154Address::Extended(self.mac_config.addr_long.to_le_bytes())),
         };
         mac_header.emit(self.tx_buf);
         let msg_len = mac_header.buffer_len() + data.len();
         self.tx_buf[mac_header.buffer_len()..msg_len].copy_from_slice(data);
 
         let mut tx_cmd = driverlib::rfc_CMD_IEEE_TX_s::new(self.tx_buf.as_mut_ptr(), msg_len as u8);
-        while pac::RFC_DBELL.CMDR().read().0 != 0 {}
-        unsafe {
-            driverlib::RFCAckIntClear();
-        };
+        self.await_cmd_ack().await;
         pac::RFC_DBELL.CMDR().write(|w| w.set_CMD((&raw mut tx_cmd) as u32));
-        while pac::RFC_DBELL.CMDR().read().0 != 0 {}
-        unsafe {
-            driverlib::RFCAckIntClear();
-        };
+        self.await_cmd_ack().await;
         unsafe {
             while read_volatile(&raw const tx_cmd.status) as u32 & RF_CORE_RADIO_OP_MASKED_STATUS
                 != RF_CORE_RADIO_OP_MASKED_STATUS_DONE

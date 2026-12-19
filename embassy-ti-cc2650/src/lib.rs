@@ -11,6 +11,7 @@ pub mod chip;
 #[cfg(feature = "debug-print")]
 pub mod debug_print;
 pub mod driverlib;
+pub mod embassy_ieee802154_channel_driver;
 pub mod gpio;
 pub mod gpt;
 pub mod i2c;

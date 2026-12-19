@@ -4,6 +4,7 @@ use crate::chip::interrupt;
 use crate::chip::interrupt::typelevel::Interrupt;
 use crate::driverlib;
 use crate::pac;
+use crate::pac::GPT0::vals;
 use core::cell::UnsafeCell;
 use core::future::poll_fn;
 use core::marker::PhantomData;
@@ -14,7 +15,6 @@ use core::sync::atomic::compiler_fence;
 use core::task::Poll;
 use embassy_hal_internal::{Peri, PeripheralType};
 use embassy_sync::waitqueue::AtomicWaker;
-use crate::pac::GPT0::vals;
 
 const OVERFLOW_CYCLES: u64 = 1u64 << 32;
 
