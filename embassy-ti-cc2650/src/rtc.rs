@@ -3,6 +3,7 @@
 use core::cell::UnsafeCell;
 use core::future::poll_fn;
 use core::marker::PhantomData;
+use core::mem::DropGuard;
 use core::sync::atomic::Ordering;
 use core::sync::atomic::compiler_fence;
 use core::task::Poll;
@@ -13,7 +14,6 @@ use crate::define_peri;
 use crate::driverlib;
 use crate::pac;
 use crate::time_driver::deadline_out_of_range;
-use embassy_hal_internal::drop::OnDrop;
 use embassy_hal_internal::{Peri, PeripheralType};
 use embassy_sync::waitqueue::AtomicWaker;
 use paste::paste;
@@ -199,7 +199,7 @@ impl<'a, T: Instance> Rtc<'a, T> {
             unsafe { driverlib::AONRTCCompareValueSet(driverlib::AON_RTC_CH0, new_time) };
         }
 
-        let drop = OnDrop::new(move || {
+        let drop = DropGuard::new((), move |()| {
             critical_section::with(|_cs| {
                 unsafe {
                     driverlib::AONRTCChannelDisable(driverlib::AON_RTC_CH0);
@@ -220,7 +220,7 @@ impl<'a, T: Instance> Rtc<'a, T> {
             Poll::Pending
         })
         .await;
-        drop.defuse();
+        DropGuard::dismiss(drop);
     }
 
     /// Sleeps for the specified amount of time in seconds.

@@ -8,11 +8,11 @@ use crate::pac;
 use core::cell::UnsafeCell;
 use core::future::poll_fn;
 use core::marker::PhantomData;
+use core::mem::DropGuard;
 use core::sync::atomic::AtomicBool;
 use core::sync::atomic::Ordering;
 use core::sync::atomic::compiler_fence;
 use core::task::Poll;
-use embassy_hal_internal::drop::OnDrop;
 use embassy_hal_internal::{Peri, PeripheralType};
 use embassy_sync::waitqueue::AtomicWaker;
 use paste::paste;
@@ -211,7 +211,7 @@ impl<'a, T: Instance> Gpt<'a, T> {
             driverlib::TimerEnable(driverlib::GPT0_BASE, driverlib::TIMER_A);
         };
 
-        let drop = OnDrop::new(move || {
+        let drop = DropGuard::new((), move |()| {
             critical_section::with(|_cs| {
                 unsafe {
                     driverlib::TimerDisable(driverlib::GPT0_BASE, driverlib::TIMER_A);
@@ -234,7 +234,7 @@ impl<'a, T: Instance> Gpt<'a, T> {
             }
         })
         .await;
-        drop.defuse();
+        DropGuard::dismiss(drop);
     }
 
     /// Sleeps for the specified amount of time in seconds.
