@@ -12,18 +12,16 @@ use embassy_stm32::usb::Driver;
 use embassy_stm32::{Config, bind_interrupts, peripherals, usb};
 use embassy_time::Timer;
 use embassy_usb::Builder;
-use embassy_usb::class::hid::{
-    HidBootProtocol, HidProtocolMode, HidSubclass, HidWriter, ReportId, RequestHandler, State,
-};
+use embassy_usb::class::hid::device::{HidWriter, RequestHandler, State};
+use embassy_usb::class::hid::{HidBootProtocol, HidProtocolMode, HidSubclass, MouseReport, ReportId};
 use embassy_usb::control::OutResponse;
 use panic_probe as _;
-use usbd_hid::descriptor::{MouseReport, SerializedDescriptor};
 
 bind_interrupts!(struct Irqs {
     OTG_FS => usb::InterruptHandler<peripherals::USB_OTG_FS>;
 });
 
-static HID_PROTOCOL_MODE: AtomicU8 = AtomicU8::new(HidProtocolMode::Boot as u8);
+static HID_PROTOCOL_MODE: AtomicU8 = AtomicU8::new(HidProtocolMode::Report as u8);
 
 // If you are trying this and your USB device doesn't connect, the most
 // common issues are the RCC config and vbus_detection
@@ -83,7 +81,7 @@ async fn main(_spawner: Spawner) {
     let mut bos_descriptor = [0; 256];
     let mut control_buf = [0; 64];
 
-    let mut request_handler = MyRequestHandler {};
+    let mut request_handler = MyRequestHandler;
 
     let mut state = State::new();
 
@@ -97,16 +95,17 @@ async fn main(_spawner: Spawner) {
     );
 
     // Create classes on the builder.
-    let config = embassy_usb::class::hid::Config {
-        report_descriptor: MouseReport::desc(),
+    let config = embassy_usb::class::hid::device::Config {
+        report_descriptor: MouseReport::DESCRIPTOR,
         request_handler: Some(&mut request_handler),
         poll_ms: 60,
         max_packet_size: 8,
         hid_subclass: HidSubclass::Boot,
         hid_boot_protocol: HidBootProtocol::Mouse,
+        interface_name: None,
     };
 
-    let mut writer = HidWriter::<_, 5>::new(&mut builder, &mut state, config);
+    let mut writer = HidWriter::<_, 4>::new(&mut builder, &mut state, config);
 
     // Build the builder.
     let mut usb = builder.build();
@@ -135,9 +134,8 @@ async fn main(_spawner: Spawner) {
                     x: 0,
                     y,
                     wheel: 0,
-                    pan: 0,
                 };
-                match writer.write_serialize(&report).await {
+                match writer.write(&report.to_bytes()).await {
                     Ok(()) => {}
                     Err(e) => warn!("Failed to send report: {:?}", e),
                 }
@@ -150,9 +148,14 @@ async fn main(_spawner: Spawner) {
     join(usb_fut, hid_fut).await;
 }
 
-struct MyRequestHandler {}
+struct MyRequestHandler;
 
 impl RequestHandler for MyRequestHandler {
+    fn reset(&mut self) {
+        info!("Device reset, reverting to report HID protocol");
+        HID_PROTOCOL_MODE.store(HidProtocolMode::Report as u8, Ordering::Relaxed);
+    }
+
     fn get_report(&mut self, id: ReportId, _buf: &mut [u8]) -> Option<usize> {
         info!("Get report for {:?}", id);
         None

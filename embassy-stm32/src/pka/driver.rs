@@ -18,8 +18,8 @@
 //!   infinity, then we fall back to separate multiplications.
 //! - ECDSA sign uses the engine's protected signing with a nonce from the `embassy-crypto` RNG
 //!   driver. Verify uses the engine's verification.
-//! - One peripheral shared by all drivers, behind a critical-section mutex, clocked only during
-//!   an operation.
+//! - One peripheral shared by all drivers, behind a critical-section mutex. The engine is only
+//!   enabled during an operation.
 //! - The engine seeds its RAM from the RNG on every enable, so the RNG must be running: with
 //!   `embassy-crypto-rng` the drivers start it, otherwise an [`Rng`](crate::rng::Rng) must be
 //!   alive.
@@ -36,29 +36,23 @@ use embassy_sync::mutex::Mutex;
 use super::EccProjectivePoint;
 use super::{EccPoint, EcdsaCurveParams, EcdsaPublicKey, EcdsaSignature, Error, Pka};
 use crate::mode::Blocking;
-use crate::suspend::ResumablePeripheral;
 
-foreach_peripheral!(
-    (pka, $inst:ident) => {
-        type BlockingPka = Pka<'static, crate::peripherals::$inst, Blocking>;
+type BlockingPka = Pka<'static, crate::peripherals::PKA, Blocking>;
 
-        static DRIVER: Mutex<CriticalSectionRawMutex, ResumablePeripheral<BlockingPka>> =
-            Mutex::new(ResumablePeripheral::new_suspended(unsafe { crate::peripherals::$inst::steal() }));
-    };
-);
+static DRIVER: Mutex<CriticalSectionRawMutex, Option<BlockingPka>> = Mutex::new(None);
 
-/// Runs `f` with the engine enabled and initialized.
+/// Runs `f` on the engine, creating the driver on first use.
 fn with_pka<R>(f: impl FnOnce(&mut BlockingPka) -> R) -> R {
     #[cfg(feature = "embassy-crypto-rng")]
     crate::rng::driver::ensure_running();
     let mut driver = DRIVER.try_lock().expect("the PKA is in use");
-    let mut pka = driver.borrow();
-    #[cfg(any(pka_v1a, pka_n6))]
+    let pka = driver.get_or_insert_with(|| Pka::new_inner(unsafe { crate::peripherals::PKA::steal() }));
+    #[cfg(any(pka_v1a, pka_c5))]
     assert!(
-        !pka.is_limited(),
+        pka.is_limited() != Ok(true),
         "the PKA of this chip only verifies ECDSA signatures (limited mode)"
     );
-    f(&mut pka)
+    f(pka)
 }
 
 /// How many nonces ECDSA signing tries before giving up on the hardware.
@@ -252,6 +246,47 @@ fn add<const N: usize, const L: usize>(
     Some(Aff {
         x: bytes(&x3.retrieve()),
         y: bytes(&y3.retrieve()),
+    })
+}
+
+/// The point with X coordinate `x` and a Y coordinate of parity `y_is_odd`, or `None` if `x`
+/// is not in the field or not the X coordinate of a point on the curve.
+///
+/// Runs on the host. The square root of `x³ + a·x + b` is its power `(p + 1) / 4`, which needs
+/// `p = 3 mod 4`, as for P-256 and P-384.
+fn decompress<const N: usize, const L: usize>(
+    curve: &EcdsaCurveParams,
+    field: &FixedMontyParams<L>,
+    x: &[u8; N],
+    y_is_odd: bool,
+) -> Option<Aff<N>> {
+    if !less_than(x, curve.p_modulus) {
+        return None;
+    }
+    let fe = |v: &[u8]| FixedMontyForm::new(&Uint::from_be_slice(v), field);
+    let x_fe = fe(x);
+    let mut a = fe(curve.a_coefficient);
+    if curve.a_coefficient_sign != 0 {
+        a = a.neg();
+    }
+    let rhs = x_fe.square().add(&a).mul(&x_fe).add(&fe(curve.b_coefficient));
+    let e = field.modulus().shr_vartime(2).wrapping_add(&Uint::ONE);
+    let mut y = rhs.pow_vartime(&e);
+    // For a non-residue the power is a root of `-rhs` instead.
+    if y.square().retrieve() != rhs.retrieve() {
+        return None;
+    }
+    let root: [u8; N] = bytes(&y.retrieve());
+    if (root[N - 1] & 1 == 1) != y_is_odd {
+        // A zero Y has no odd counterpart.
+        if is_zero(&root) {
+            return None;
+        }
+        y = y.neg();
+    }
+    Some(Aff {
+        x: *x,
+        y: bytes(&y.retrieve()),
     })
 }
 
@@ -521,6 +556,10 @@ macro_rules! impl_curve {
 
                     fn point_to_affine(p: &Pt<N>) -> Option<$point> {
                         p.as_ref().map(to_point)
+                    }
+
+                    fn point_decompress(x: &[u8; N], y_is_odd: bool) -> Option<$point> {
+                        decompress(&CURVE, &FIELD, x, y_is_odd).map(|p| to_point(&p))
                     }
 
                     fn point_is_identity(p: &Pt<N>) -> bool {

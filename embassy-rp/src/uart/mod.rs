@@ -12,11 +12,10 @@ use pac::uart::regs::Uartris;
 
 use crate::clocks::clk_peri_freq;
 use crate::dma::{Channel, ChannelInstance};
-use crate::gpio::{AnyPin, SealedPin};
+use crate::gpio::Flex;
 use crate::interrupt::typelevel::{Binding, Interrupt as _};
 use crate::interrupt::{Interrupt, InterruptExt};
 use crate::mode::{Async, Blocking, Mode};
-use crate::pac::io::vals::{Inover, Outover};
 use crate::{RegExt, dma, interrupt, mode, pac, peripherals};
 
 mod buffered;
@@ -158,6 +157,9 @@ pub struct Uart<'d, M: Mode> {
 pub struct UartTx<'d, M: Mode> {
     info: &'static Info,
     tx_dma: Option<dma::Channel<'d, mode::Async>>,
+    /// `None` in handles from `split_ref`, which don't own the pins.
+    _tx: Option<Flex<'d>>,
+    _cts: Option<Flex<'d>>,
     phantom: PhantomData<M>,
 }
 
@@ -166,6 +168,8 @@ impl<'d, M: Mode> UartTx<'d, M> {
         UartTx {
             info: self.info,
             tx_dma: self.tx_dma.as_mut().map(|dma| dma.reborrow()),
+            _tx: None,
+            _cts: None,
             phantom: PhantomData,
         }
     }
@@ -176,6 +180,9 @@ pub struct UartRx<'d, M: Mode> {
     info: &'static Info,
     dma_state: &'static DmaState,
     rx_dma: Option<dma::Channel<'d, mode::Async>>,
+    /// `None` in handles from `split_ref`, which don't own the pins.
+    rx: Option<Flex<'d>>,
+    _rts: Option<Flex<'d>>,
     /// True for a handle produced by `split_ref`, which borrows the peripheral rather than
     /// owning it and so must not tear it down when it goes out of scope.
     is_borrowed: bool,
@@ -188,6 +195,8 @@ impl<'d, M: Mode> UartRx<'d, M> {
             info: self.info,
             dma_state: self.dma_state,
             rx_dma: self.rx_dma.as_mut().map(|dma| dma.reborrow()),
+            rx: None,
+            _rts: None,
             is_borrowed: true,
             phantom: PhantomData,
         }
@@ -195,10 +204,17 @@ impl<'d, M: Mode> UartRx<'d, M> {
 }
 
 impl<'d, M: Mode> UartTx<'d, M> {
-    fn new_inner(info: &'static Info, tx_dma: Option<Channel<'d, mode::Async>>) -> Self {
+    fn new_inner(
+        info: &'static Info,
+        tx: Option<Flex<'d>>,
+        cts: Option<Flex<'d>>,
+        tx_dma: Option<Channel<'d, mode::Async>>,
+    ) -> Self {
         Self {
             info,
             tx_dma,
+            _tx: tx,
+            _cts: cts,
             phantom: PhantomData,
         }
     }
@@ -243,7 +259,7 @@ impl<'d, M: Mode> UartTx<'d, M> {
         let divx64 = (((regs.uartibrd().read().baud_divint() as u32) << 6)
             + regs.uartfbrd().read().baud_divfrac() as u32) as u64;
         let div_clk = clk_peri_freq() as u64 * 64;
-        let wait_usecs = (1_000_000 * bits as u64 * divx64 * 16 + div_clk - 1) / div_clk;
+        let wait_usecs = (1_000_000 * bits as u64 * divx64 * 16).div_ceil(div_clk);
 
         self.blocking_flush().unwrap();
         while self.busy() {}
@@ -256,25 +272,9 @@ impl<'d, M: Mode> UartTx<'d, M> {
 impl<'d> UartTx<'d, Blocking> {
     /// Create a new UART TX instance for blocking mode operations.
     pub fn new_blocking<T: Instance>(_uart: Peri<'d, T>, tx: Peri<'d, impl TxPin<T>>, config: Config) -> Self {
-        Uart::<Blocking>::init(T::info(), Some(tx.into()), None, None, None, config);
-        Self::new_inner(T::info(), None)
-    }
-
-    /// Convert this uart TX instance into a buffered uart using the provided
-    /// irq and transmit buffer.
-    pub fn into_buffered<T: Instance>(
-        self,
-        _irq: impl Binding<T::Interrupt, BufferedInterruptHandler<T>>,
-        tx_buffer: &'d mut [u8],
-    ) -> BufferedUartTx<'d> {
-        buffered::init_buffers(T::info(), T::buffered_state(), Some(tx_buffer), None);
-
-        BufferedUartTx {
-            info: T::info(),
-            state: T::buffered_state(),
-            is_borrowed: false,
-            _phantom: PhantomData,
-        }
+        let mut tx = Flex::new_unconfigured(tx);
+        Uart::<Blocking>::init(T::info(), Some(&mut tx), None, None, None, config);
+        Self::new_inner(T::info(), Some(tx), None, None)
     }
 }
 
@@ -287,8 +287,9 @@ impl<'d> UartTx<'d, Async> {
         irq: impl crate::interrupt::typelevel::Binding<TxDma::Interrupt, crate::dma::InterruptHandler<TxDma>> + 'd,
         config: Config,
     ) -> Self {
-        Uart::<Async>::init(T::info(), Some(tx.into()), None, None, None, config);
-        Self::new_inner(T::info(), Some(Channel::new(tx_dma, irq)))
+        let mut tx = Flex::new_unconfigured(tx);
+        Uart::<Async>::init(T::info(), Some(&mut tx), None, None, None, config);
+        Self::new_inner(T::info(), Some(tx), None, Some(Channel::new(tx_dma, irq)))
     }
 
     /// Write to UART TX from the provided buffer using DMA.
@@ -302,7 +303,7 @@ impl<'d> UartTx<'d, Async> {
             self.tx_dma.as_mut().unwrap().write(
                 buffer,
                 self.info.regs.uartdr().as_ptr() as *mut _,
-                self.info.tx_dreq.into(),
+                self.info.tx_dreq,
                 false,
             )
         };
@@ -315,6 +316,8 @@ impl<'d, M: Mode> UartRx<'d, M> {
     fn new_inner(
         info: &'static Info,
         dma_state: &'static DmaState,
+        rx: Option<Flex<'d>>,
+        rts: Option<Flex<'d>>,
         has_irq: bool,
         rx_dma: Option<dma::Channel<'d, mode::Async>>,
     ) -> Self {
@@ -329,6 +332,8 @@ impl<'d, M: Mode> UartRx<'d, M> {
             info,
             dma_state,
             rx_dma,
+            rx,
+            _rts: rts,
             is_borrowed: false,
             phantom: PhantomData,
         }
@@ -341,6 +346,11 @@ impl<'d, M: Mode> UartRx<'d, M> {
             buffer = &mut buffer[received..];
         }
         Ok(())
+    }
+
+    /// Check whether the RX FIFO holds data, i.e. whether a read would not block.
+    pub fn read_ready(&mut self) -> bool {
+        !self.info.regs.uartfr().read().rxfe()
     }
 
     /// Returns Ok(len) if no errors occurred. Returns Err((len, err)) if an error was
@@ -377,6 +387,12 @@ impl<'d, M: Mode> Drop for UartRx<'d, M> {
             return;
         }
 
+        // The RX pin is disconnected when `self.rx` drops, and a disconnected UART input reads
+        // low, so stop the receiver before it fills the FIFO with breaks.
+        if self.rx.is_some() {
+            self.info.regs.uartcr().modify(|w| w.set_rxe(false));
+        }
+
         if self.rx_dma.is_some() {
             self.info.interrupt.disable();
             // clear dma flags. irq handlers use these to disambiguate among themselves.
@@ -392,25 +408,9 @@ impl<'d, M: Mode> Drop for UartRx<'d, M> {
 impl<'d> UartRx<'d, Blocking> {
     /// Create a new UART RX instance for blocking mode operations.
     pub fn new_blocking<T: Instance>(_uart: Peri<'d, T>, rx: Peri<'d, impl RxPin<T>>, config: Config) -> Self {
-        Uart::<Blocking>::init(T::info(), None, Some(rx.into()), None, None, config);
-        Self::new_inner(T::info(), T::dma_state(), false, None)
-    }
-
-    /// Convert this uart RX instance into a buffered uart using the provided
-    /// irq and receive buffer.
-    pub fn into_buffered<T: Instance>(
-        self,
-        _irq: impl Binding<T::Interrupt, BufferedInterruptHandler<T>>,
-        rx_buffer: &'d mut [u8],
-    ) -> BufferedUartRx<'d> {
-        buffered::init_buffers(T::info(), T::buffered_state(), None, Some(rx_buffer));
-
-        BufferedUartRx {
-            info: T::info(),
-            state: T::buffered_state(),
-            is_borrowed: false,
-            _phantom: PhantomData,
-        }
+        let mut rx = Flex::new_unconfigured(rx);
+        Uart::<Blocking>::init(T::info(), None, Some(&mut rx), None, None, config);
+        Self::new_inner(T::info(), T::dma_state(), Some(rx), None, false, None)
     }
 }
 
@@ -448,8 +448,16 @@ impl<'d> UartRx<'d, Async> {
         + 'd,
         config: Config,
     ) -> Self {
-        Uart::<Async>::init(T::info(), None, Some(rx.into()), None, None, config);
-        Self::new_inner(T::info(), T::dma_state(), true, Some(Channel::new(rx_dma, irq)))
+        let mut rx = Flex::new_unconfigured(rx);
+        Uart::<Async>::init(T::info(), None, Some(&mut rx), None, None, config);
+        Self::new_inner(
+            T::info(),
+            T::dma_state(),
+            Some(rx),
+            None,
+            true,
+            Some(Channel::new(rx_dma, irq)),
+        )
     }
 
     /// Read from UART RX into the provided buffer.
@@ -466,10 +474,11 @@ impl<'d> UartRx<'d, Async> {
 
         // then drain the fifo. we need to read at most 32 bytes. errors that apply
         // to fifo bytes will be reported directly.
-        let buffer = match {
+        let res = {
             let limit = buffer.len().min(32);
             self.drain_fifo(&mut buffer[0..limit])
-        } {
+        };
+        let buffer = match res {
             Ok(len) if len < buffer.len() => &mut buffer[len..],
             Ok(_) => return Ok(()),
             Err((_i, e)) => return Err(e),
@@ -494,7 +503,7 @@ impl<'d> UartRx<'d, Async> {
             self.rx_dma.as_mut().unwrap().read(
                 self.info.regs.uartdr().as_ptr() as *const _,
                 buffer,
-                self.info.rx_dreq.into(),
+                self.info.rx_dreq,
                 false,
             )
         };
@@ -621,10 +630,11 @@ impl<'d> UartRx<'d, Async> {
 
         // then drain the fifo. we need to read at most 32 bytes. errors that apply
         // to fifo bytes will be reported directly.
-        let mut sbuffer = match {
+        let res = {
             let limit = buffer.len().min(32);
             self.drain_fifo(&mut buffer[0..limit])
-        } {
+        };
+        let mut sbuffer = match res {
             // Drained fifo, still some room left!
             Ok(len) if len < buffer.len() => &mut buffer[len..],
             // Drained (some/all of the fifo), no room left
@@ -662,7 +672,7 @@ impl<'d> UartRx<'d, Async> {
                 self.rx_dma.as_mut().unwrap().read(
                     self.info.regs.uartdr().as_ptr() as *const _,
                     sbuffer,
-                    self.info.rx_dreq.into(),
+                    self.info.rx_dreq,
                     false,
                 )
             };
@@ -756,14 +766,14 @@ impl<'d> UartRx<'d, Async> {
                         // character. This is an error.
                         //
                         // NOTE: we COULD potentially return Ok(buffer.len()) here, since we
-                        // know a line break occured at SOME POINT after the DMA completed.
+                        // know a line break occurred at SOME POINT after the DMA completed.
                         //
                         // However, we have no way of knowing if there was extra data BEFORE
                         // that line break, so instead return an Err to signal to the caller
                         // that there are "leftovers", and they'll catch the actual line break
                         // on the next call.
                         //
-                        // Doing it like this also avoids racyness: now whether you finished
+                        // Doing it like this also avoids races: now whether you finished
                         // the full read BEFORE the line break occurred or AFTER the line break
                         // occurs, you still get `MissingBreak(buffer.len())` instead of sometimes
                         // getting `Ok(buffer.len())` if you were "late enough" to observe the
@@ -791,7 +801,17 @@ impl<'d> Uart<'d, Blocking> {
         rx: Peri<'d, impl RxPin<T>>,
         config: Config,
     ) -> Self {
-        Self::new_inner(uart, tx.into(), rx.into(), None, None, false, None, None, config)
+        Self::new_inner(
+            uart,
+            Flex::new_unconfigured(tx),
+            Flex::new_unconfigured(rx),
+            None,
+            None,
+            false,
+            None,
+            None,
+            config,
+        )
     }
 
     /// Create a new UART with hardware flow control (RTS/CTS)
@@ -805,41 +825,15 @@ impl<'d> Uart<'d, Blocking> {
     ) -> Self {
         Self::new_inner(
             uart,
-            tx.into(),
-            rx.into(),
-            Some(rts.into()),
-            Some(cts.into()),
+            Flex::new_unconfigured(tx),
+            Flex::new_unconfigured(rx),
+            Some(Flex::new_unconfigured(rts)),
+            Some(Flex::new_unconfigured(cts)),
             false,
             None,
             None,
             config,
         )
-    }
-
-    /// Convert this uart instance into a buffered uart using the provided
-    /// irq, transmit and receive buffers.
-    pub fn into_buffered<T: Instance>(
-        self,
-        _irq: impl Binding<T::Interrupt, BufferedInterruptHandler<T>>,
-        tx_buffer: &'d mut [u8],
-        rx_buffer: &'d mut [u8],
-    ) -> BufferedUart<'d> {
-        buffered::init_buffers(T::info(), T::buffered_state(), Some(tx_buffer), Some(rx_buffer));
-
-        BufferedUart {
-            rx: BufferedUartRx {
-                info: T::info(),
-                state: T::buffered_state(),
-                is_borrowed: false,
-                _phantom: PhantomData,
-            },
-            tx: BufferedUartTx {
-                info: T::info(),
-                state: T::buffered_state(),
-                is_borrowed: false,
-                _phantom: PhantomData,
-            },
-        }
     }
 }
 
@@ -861,8 +855,8 @@ impl<'d> Uart<'d, Async> {
         let rx_dma_ch = dma::Channel::new(rx_dma, irq);
         Self::new_inner(
             uart,
-            tx.into(),
-            rx.into(),
+            Flex::new_unconfigured(tx),
+            Flex::new_unconfigured(rx),
             None,
             None,
             true,
@@ -873,6 +867,7 @@ impl<'d> Uart<'d, Async> {
     }
 
     /// Create a new DMA enabled UART with hardware flow control (RTS/CTS)
+    #[allow(clippy::too_many_arguments)]
     pub fn new_with_rtscts<T: Instance, TxDma: ChannelInstance, RxDma: ChannelInstance>(
         uart: Peri<'d, T>,
         tx: Peri<'d, impl TxPin<T>>,
@@ -891,10 +886,10 @@ impl<'d> Uart<'d, Async> {
         let rx_dma_ch = dma::Channel::new(rx_dma, irq);
         Self::new_inner(
             uart,
-            tx.into(),
-            rx.into(),
-            Some(rts.into()),
-            Some(cts.into()),
+            Flex::new_unconfigured(tx),
+            Flex::new_unconfigured(rx),
+            Some(Flex::new_unconfigured(rts)),
+            Some(Flex::new_unconfigured(cts)),
             true,
             Some(tx_dma_ch),
             Some(rx_dma_ch),
@@ -904,12 +899,13 @@ impl<'d> Uart<'d, Async> {
 }
 
 impl<'d, M: Mode> Uart<'d, M> {
+    #[allow(clippy::too_many_arguments)]
     fn new_inner<T: Instance>(
         _uart: Peri<'d, T>,
-        mut tx: Peri<'d, AnyPin>,
-        mut rx: Peri<'d, AnyPin>,
-        mut rts: Option<Peri<'d, AnyPin>>,
-        mut cts: Option<Peri<'d, AnyPin>>,
+        mut tx: Flex<'d>,
+        mut rx: Flex<'d>,
+        mut rts: Option<Flex<'d>>,
+        mut cts: Option<Flex<'d>>,
         has_irq: bool,
         tx_dma: Option<dma::Channel<'d, mode::Async>>,
         rx_dma: Option<dma::Channel<'d, mode::Async>>,
@@ -917,63 +913,47 @@ impl<'d, M: Mode> Uart<'d, M> {
     ) -> Self {
         Self::init(
             T::info(),
-            Some(tx.reborrow()),
-            Some(rx.reborrow()),
-            rts.as_mut().map(|x| x.reborrow()),
-            cts.as_mut().map(|x| x.reborrow()),
+            Some(&mut tx),
+            Some(&mut rx),
+            rts.as_mut(),
+            cts.as_mut(),
             config,
         );
 
         Self {
-            tx: UartTx::new_inner(T::info(), tx_dma),
-            rx: UartRx::new_inner(T::info(), T::dma_state(), has_irq, rx_dma),
+            tx: UartTx::new_inner(T::info(), Some(tx), cts, tx_dma),
+            rx: UartRx::new_inner(T::info(), T::dma_state(), Some(rx), rts, has_irq, rx_dma),
         }
     }
 
     fn init(
         info: &Info,
-        tx: Option<Peri<'_, AnyPin>>,
-        rx: Option<Peri<'_, AnyPin>>,
-        rts: Option<Peri<'_, AnyPin>>,
-        cts: Option<Peri<'_, AnyPin>>,
+        tx: Option<&mut Flex<'_>>,
+        rx: Option<&mut Flex<'_>>,
+        rts: Option<&mut Flex<'_>>,
+        cts: Option<&mut Flex<'_>>,
         config: Config,
     ) {
         let r = info.regs;
-        if let Some(pin) = &tx {
-            let funcsel = {
-                let pin_number = ((pin.gpio().as_ptr() as u32) & 0x1FF) / 8;
-                if (pin_number % 4) == 0 { 2 } else { 11 }
+        let (txen, rxen, ctsen, rtsen) = (tx.is_some(), rx.is_some(), cts.is_some(), rts.is_some());
+        if let Some(pin) = tx {
+            let funcsel = if pin.pin_number().pin().is_multiple_of(4) {
+                2
+            } else {
+                11
             };
-            pin.gpio().ctrl().write(|w| {
-                w.set_funcsel(funcsel);
-                w.set_outover(if config.invert_tx {
-                    Outover::Invert
-                } else {
-                    Outover::Normal
-                });
-            });
-            pin.pad_ctrl().write(|w| {
-                #[cfg(feature = "_rp235x")]
-                w.set_iso(false);
-                w.set_ie(true);
-            });
+            pin.set_output_inversion(config.invert_tx);
+            pin.write_pad(|w| w.set_ie(true));
+            pin.set_function(funcsel);
         }
-        if let Some(pin) = &rx {
-            let funcsel = {
-                let pin_number = ((pin.gpio().as_ptr() as u32) & 0x1FF) / 8;
-                if ((pin_number - 1) % 4) == 0 { 2 } else { 11 }
+        if let Some(pin) = rx {
+            let funcsel = if (pin.pin_number().pin() - 1).is_multiple_of(4) {
+                2
+            } else {
+                11
             };
-            pin.gpio().ctrl().write(|w| {
-                w.set_funcsel(funcsel);
-                w.set_inover(if config.invert_rx {
-                    Inover::Invert
-                } else {
-                    Inover::Normal
-                });
-            });
-            pin.pad_ctrl().write(|w| {
-                #[cfg(feature = "_rp235x")]
-                w.set_iso(false);
+            pin.set_input_inversion(config.invert_rx);
+            pin.write_pad(|w| {
                 w.set_ie(true);
                 if config.invert_rx {
                     w.set_pde(true);
@@ -981,36 +961,17 @@ impl<'d, M: Mode> Uart<'d, M> {
                     w.set_pue(true);
                 }
             });
+            pin.set_function(funcsel);
         }
-        if let Some(pin) = &cts {
-            pin.gpio().ctrl().write(|w| {
-                w.set_funcsel(2);
-                w.set_inover(if config.invert_cts {
-                    Inover::Invert
-                } else {
-                    Inover::Normal
-                });
-            });
-            pin.pad_ctrl().write(|w| {
-                #[cfg(feature = "_rp235x")]
-                w.set_iso(false);
-                w.set_ie(true);
-            });
+        if let Some(pin) = cts {
+            pin.set_input_inversion(config.invert_cts);
+            pin.write_pad(|w| w.set_ie(true));
+            pin.set_function(2);
         }
-        if let Some(pin) = &rts {
-            pin.gpio().ctrl().write(|w| {
-                w.set_funcsel(2);
-                w.set_outover(if config.invert_rts {
-                    Outover::Invert
-                } else {
-                    Outover::Normal
-                });
-            });
-            pin.pad_ctrl().write(|w| {
-                #[cfg(feature = "_rp235x")]
-                w.set_iso(false);
-                w.set_ie(true);
-            });
+        if let Some(pin) = rts {
+            pin.set_output_inversion(config.invert_rts);
+            pin.write_pad(|w| w.set_ie(true));
+            pin.set_function(2);
         }
 
         Self::set_config_inner(info, config);
@@ -1022,10 +983,10 @@ impl<'d, M: Mode> Uart<'d, M> {
 
         r.uartcr().write(|w| {
             w.set_uarten(true);
-            w.set_rxe(true);
-            w.set_txe(true);
-            w.set_ctsen(cts.is_some());
-            w.set_rtsen(rts.is_some());
+            w.set_rxe(rxen);
+            w.set_txe(txen);
+            w.set_ctsen(ctsen);
+            w.set_rtsen(rtsen);
         });
     }
 
@@ -1098,19 +1059,7 @@ impl<'d, M: Mode> Uart<'d, M> {
     fn set_baudrate_nowait(info: &Info, baudrate: u32) {
         let r = info.regs;
 
-        let clk_base = crate::clocks::clk_peri_freq();
-
-        let baud_rate_div = (8 * clk_base) / baudrate;
-        let mut baud_ibrd = baud_rate_div >> 7;
-        let mut baud_fbrd = ((baud_rate_div & 0x7f) + 1) / 2;
-
-        if baud_ibrd == 0 {
-            baud_ibrd = 1;
-            baud_fbrd = 0;
-        } else if baud_ibrd >= 65535 {
-            baud_ibrd = 65535;
-            baud_fbrd = 0;
-        }
+        let (baud_ibrd, baud_fbrd) = baud_divisors(crate::clocks::clk_peri_freq(), baudrate);
 
         // Load PL011's baud divisor registers
         r.uartibrd().write_value(pac::uart::regs::Uartibrd(baud_ibrd));
@@ -1156,6 +1105,11 @@ impl<'d, M: Mode> Uart<'d, M> {
         self.rx.blocking_read(buffer)
     }
 
+    /// Check whether the RX FIFO holds data, i.e. whether a read would not block.
+    pub fn read_ready(&mut self) -> bool {
+        self.rx.read_ready()
+    }
+
     /// Check if UART is busy transmitting.
     pub fn busy(&self) -> bool {
         self.tx.busy()
@@ -1194,16 +1148,16 @@ impl<'d> Uart<'d, Async> {
     /// Read until the buffer is full or a line break occurs.
     ///
     /// See [`UartRx::read_to_break()`] for more details
-    pub async fn read_to_break<'a>(&mut self, buf: &'a mut [u8]) -> Result<usize, ReadToBreakError> {
+    pub async fn read_to_break(&mut self, buf: &mut [u8]) -> Result<usize, ReadToBreakError> {
         self.rx.read_to_break(buf).await
     }
 
     /// Read until the buffer is full or a line break occurs after at least `min_count` bytes have been read.
     ///
     /// See [`UartRx::read_to_break_with_count()`] for more details
-    pub async fn read_to_break_with_count<'a>(
+    pub async fn read_to_break_with_count(
         &mut self,
-        buf: &'a mut [u8],
+        buf: &mut [u8],
         min_count: usize,
     ) -> Result<usize, ReadToBreakError> {
         self.rx.read_to_break_with_count(buf, min_count).await
@@ -1463,3 +1417,45 @@ impl_pin!(PIN_43, UART1, RxPin);
 impl_pin!(PIN_46, UART0, TxPin);
 #[cfg(feature = "rp235xb")]
 impl_pin!(PIN_47, UART0, RxPin);
+
+/// PL011 integer and fractional (1/64) baud rate divisors, rounded to nearest.
+fn baud_divisors(clk_base: u32, baudrate: u32) -> (u32, u32) {
+    // Divisor in 1/128 steps plus one, so that dropping the last bit rounds to nearest.
+    // Rounding the half up instead gives 64 when the low 7 bits are all set, which does
+    // not fit in the 6-bit UARTFBRD and leaves the fraction at 0.
+    let baud_rate_div = (8 * clk_base) / baudrate + 1;
+    let mut baud_ibrd = baud_rate_div >> 7;
+    let mut baud_fbrd = (baud_rate_div & 0x7f) >> 1;
+
+    if baud_ibrd == 0 {
+        baud_ibrd = 1;
+        baud_fbrd = 0;
+    } else if baud_ibrd >= 65535 {
+        baud_ibrd = 65535;
+        baud_fbrd = 0;
+    }
+
+    (baud_ibrd, baud_fbrd)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::baud_divisors;
+
+    #[test]
+    fn baud_divisor_math() {
+        // 125 MHz / (16 * 115200) = 67.817
+        assert_eq!(baud_divisors(125_000_000, 115_200), (67, 52));
+        // 125 MHz / (16 * 977000) = 7.996, used to give a fraction of 64
+        assert_eq!(baud_divisors(125_000_000, 977_000), (8, 0));
+
+        for clk_base in [48_000_000, 125_000_000, 150_000_000] {
+            for baudrate in (clk_base / 65535 / 16 + 1)..=(clk_base / 16) {
+                let (ibrd, fbrd) = baud_divisors(clk_base, baudrate);
+                assert!(fbrd < 64);
+                let actual = clk_base as f64 / (16.0 * (ibrd as f64 + fbrd as f64 / 64.0));
+                assert!((actual / baudrate as f64 - 1.0).abs() < 0.01, "{clk_base} {baudrate}");
+            }
+        }
+    }
+}

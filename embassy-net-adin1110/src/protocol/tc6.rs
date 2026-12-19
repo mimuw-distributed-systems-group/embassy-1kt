@@ -20,7 +20,7 @@
 
 use embedded_hal_async::spi::{Operation, SpiDevice};
 #[cfg(feature = "packetmeta-id")]
-use xarxa_driver::PacketBuf;
+use xarxa_driver::DriverBuf;
 
 use super::Adin1110Protocol;
 use crate::crc32::ETH_FCS;
@@ -613,14 +613,14 @@ impl<SPI: SpiDevice> Tc6<SPI> {
         }
     }
 
-    pub(crate) async fn receive_packet(&mut self, frame: &mut PacketBuf) -> Result<usize, AdinError<SPI::Error>> {
+    pub(crate) async fn receive_packet(&mut self, frame: &mut DriverBuf) -> Result<usize, AdinError<SPI::Error>> {
         let (port, len) = self.read_frame(frame).await?;
         frame.meta_mut().id = u32::from(port);
         Ok(len)
     }
 
     /// Returns `None` without transmitting if the packet id names no port.
-    pub(crate) async fn transmit_packet(&mut self, frame: &PacketBuf) -> Option<Result<(), AdinError<SPI::Error>>> {
+    pub(crate) async fn transmit_packet(&mut self, frame: &DriverBuf) -> Option<Result<(), AdinError<SPI::Error>>> {
         let id = frame.meta().id;
         let Some(port) = self.packet_id_tx_port(id) else {
             error!("TX packet id {:08x} names no port, DROP", id);
@@ -762,7 +762,7 @@ mod tests {
         tx_port: TxPort,
     ) -> (MockTc6, embedded_hal_mock::common::Generic<SpiTransaction<u8>>) {
         let spi = SpiMock::new(expectations);
-        let spi_dev = ExclusiveDevice::new(spi.clone(), CsPinMock, MockDelay {});
+        let spi_dev = ExclusiveDevice::new(spi.clone(), CsPinMock, MockDelay {}).unwrap();
         let mut tc6 = Tc6::new(spi_dev, false, tx_port);
         tc6.set_port_count(2);
         (tc6, spi)
@@ -1316,8 +1316,15 @@ mod tests {
     }
 
     #[cfg(feature = "packetmeta-id")]
-    fn packet_with_id(frame: &[u8], id: u32) -> PacketBuf {
-        let mut buf = PacketBuf::try_new().unwrap();
+    fn new_buf() -> DriverBuf {
+        use xarxa::Pool;
+        static POOL: xarxa::StaticPool<1514, 64> = xarxa::StaticPool::new();
+        POOL.alloc().unwrap()
+    }
+
+    #[cfg(feature = "packetmeta-id")]
+    fn packet_with_id(frame: &[u8], id: u32) -> DriverBuf {
+        let mut buf = new_buf();
         buf.set_len(frame.len());
         buf.copy_from_slice(frame);
         buf.meta_mut().id = id;
@@ -1369,7 +1376,7 @@ mod tests {
             let (mut tc6, mut spi) = harness(&expectations);
             tc6.rca = 1;
 
-            let mut buf = PacketBuf::try_new().unwrap();
+            let mut buf = new_buf();
             buf.set_len(MTU);
             let n = tc6.receive_packet(&mut buf).await.expect("receive_packet");
             assert_eq!(buf.meta().id, id);

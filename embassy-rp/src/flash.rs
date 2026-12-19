@@ -23,7 +23,7 @@ pub const BOOTRAM_BASE: *const u32 = 0x400e0000 as _;
 
 /// If running from RAM, we might have no boot2. Use bootrom `flash_enter_cmd_xip` instead.
 // TODO: when run-from-ram is set, completely skip the "pause cores and jumpp to RAM" dance.
-pub const USE_BOOT2: bool = !cfg!(feature = "run-from-ram") | cfg!(feature = "_rp235x");
+pub const USE_BOOT2: bool = !cfg!(feature = "run-from-ram");
 
 // **NOTE**:
 //
@@ -127,7 +127,7 @@ impl<'a, 'd, const FLASH_SIZE: usize> Drop for BackgroundRead<'a, 'd, FLASH_SIZE
 
 /// Flash driver.
 pub struct Flash<'d, M: Mode, const FLASH_SIZE: usize> {
-    dma: Option<dma::Channel<'d, mode::Async>>,
+    dma: M::IfAsync<dma::Channel<'d, mode::Async>>,
     phantom: PhantomData<(&'d mut (), M)>,
 }
 
@@ -268,7 +268,7 @@ impl<'d, const FLASH_SIZE: usize> Flash<'d, Blocking, FLASH_SIZE> {
     /// Create a new flash driver in blocking mode.
     pub fn new_blocking<T: Instance>(_flash: Peri<'d, T>) -> Self {
         Self {
-            dma: None,
+            dma: (),
             phantom: PhantomData,
         }
     }
@@ -282,7 +282,7 @@ impl<'d, const FLASH_SIZE: usize> Flash<'d, Async, FLASH_SIZE> {
         irq: impl interrupt::typelevel::Binding<D::Interrupt, dma::InterruptHandler<D>> + 'd,
     ) -> Self {
         Self {
-            dma: Some(dma::Channel::new(dma, irq)),
+            dma: dma::Channel::new(dma, irq),
             phantom: PhantomData,
         }
     }
@@ -308,7 +308,7 @@ impl<'d, const FLASH_SIZE: usize> Flash<'d, Async, FLASH_SIZE> {
         if length > self.capacity() || offset > self.capacity() - length {
             return Err(Error::OutOfBounds);
         }
-        if offset % 4 != 0 {
+        if !offset.is_multiple_of(4) {
             return Err(Error::Unaligned);
         }
 
@@ -332,8 +332,6 @@ impl<'d, const FLASH_SIZE: usize> Flash<'d, Async, FLASH_SIZE> {
         const XIP_AUX_BASE: *const u32 = 0x50500000 as *const _;
         let transfer = unsafe {
             self.dma
-                .as_mut()
-                .unwrap()
                 .read(XIP_AUX_BASE, data, pac::dma::vals::TreqSel::XipStream, false)
         };
 
@@ -352,12 +350,12 @@ impl<'d, const FLASH_SIZE: usize> Flash<'d, Async, FLASH_SIZE> {
         use core::mem::MaybeUninit;
 
         // Checked early to simplify address validity checks
-        if bytes.len() % 4 != 0 {
+        if !bytes.len().is_multiple_of(4) {
             return Err(Error::Unaligned);
         }
 
         // If the destination address is already aligned, then we can just DMA directly
-        if (bytes.as_ptr() as u32) % 4 == 0 {
+        if (bytes.as_ptr() as u32).is_multiple_of(4) {
             // Safety: alignment and size have been checked for compatibility
             let buf: &mut [u32] =
                 unsafe { core::slice::from_raw_parts_mut(bytes.as_mut_ptr() as *mut u32, bytes.len() / 4) };
@@ -635,11 +633,13 @@ pub(crate) mod ram_helpers {
     ///   - interrupts must be disabled
     ///   - 2nd core must be running code from RAM or ROM with interrupts disabled
     ///   - DMA must not access flash memory
+    ///
     /// Length of data must be a multiple of 4096
     /// addr must be aligned to 4096
     #[inline(never)]
     #[unsafe(link_section = ".data.ram_func")]
     #[cfg(feature = "rp2040")]
+    #[allow(unused_variables)]
     unsafe fn write_flash_inner(addr: u32, len: u32, data: Option<&[u8]>, ptrs: *const FlashFunctionPointers) {
         #[cfg(target_arch = "arm")]
         core::arch::asm!(
@@ -700,6 +700,7 @@ pub(crate) mod ram_helpers {
     ///   - interrupts must be disabled
     ///   - 2nd core must be running code from RAM or ROM with interrupts disabled
     ///   - DMA must not access flash memory
+    ///
     /// Length of data must be a multiple of 4096
     /// addr must be aligned to 4096
     #[inline(never)]
@@ -824,6 +825,7 @@ pub(crate) mod ram_helpers {
     #[inline(never)]
     #[unsafe(link_section = ".data.ram_func")]
     #[cfg(feature = "rp2040")]
+    #[allow(unused_variables)]
     unsafe fn read_flash_inner(cmd: FlashCommand, ptrs: *const FlashFunctionPointers) {
         #[cfg(target_arch = "arm")]
         core::arch::asm!(

@@ -22,7 +22,7 @@ use embassy_time::Duration;
 use embedded_hal::digital::OutputPin;
 use embedded_hal::spi::{Operation, SpiDevice};
 use traits::U16Ext;
-use xarxa_driver::{Capabilities, HardwareAddress, LinkState, NotSupported, PacketBuf};
+use xarxa_driver::{Capabilities, DriverBuf, HardwareAddress, LinkState, NotSupported, RxWanted};
 
 // Total buffer size (see section 3.2)
 const BUF_SZ: u16 = 8 * 1024;
@@ -54,6 +54,9 @@ pub struct Enc28j60<S, O> {
 
     // address of the next packet in buffer memory
     next_packet: u16,
+
+    // empty buffer from the stack, to receive the next packet into
+    rx_buf: Option<DriverBuf>,
 }
 
 impl<S, O> Enc28j60<S, O>
@@ -73,6 +76,7 @@ where
 
             bank: Bank::Bank0,
             next_packet: RXST,
+            rx_buf: None,
         };
         res.init();
         res
@@ -656,19 +660,38 @@ where
         Ok(())
     }
 
-    fn receive(&mut self) -> Option<PacketBuf> {
-        let mut buf = PacketBuf::try_new()?;
+    fn rx_wanted(&mut self) -> RxWanted {
+        let starved = self.rx_buf.is_none();
+        RxWanted {
+            count: starved as usize,
+            starved,
+        }
+    }
+
+    fn rx_give(&mut self, buf: DriverBuf) {
+        self.rx_buf = Some(buf);
+    }
+
+    fn receive(&mut self) -> Option<DriverBuf> {
+        let mut buf = self.rx_buf.take()?;
         buf.set_len(MTU.min(buf.capacity()));
-        let n = self.receive(&mut buf)?;
-        buf.set_len(n);
-        Some(buf)
+        match self.receive(&mut buf) {
+            Some(n) => {
+                buf.set_len(n);
+                Some(buf)
+            }
+            None => {
+                self.rx_buf = Some(buf);
+                None
+            }
+        }
     }
 
     fn can_transmit(&mut self) -> bool {
         true
     }
 
-    fn transmit(&mut self, buf: PacketBuf) -> Result<(), PacketBuf> {
+    fn transmit(&mut self, buf: DriverBuf) -> Result<(), DriverBuf> {
         Enc28j60::transmit(self, &buf);
         Ok(())
     }

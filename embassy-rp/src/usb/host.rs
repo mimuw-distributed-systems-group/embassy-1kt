@@ -6,8 +6,8 @@ use core::task::Poll;
 
 use embassy_sync::waitqueue::AtomicWaker;
 use embassy_usb_driver::host::{
-    DeviceEvent, HostError, PipeError, SplitInfo, SplitSpeed, TimeoutConfig, UsbHostAllocator, UsbHostController,
-    UsbPipe, pipe,
+    AddressSet, DeviceEvent, HostError, PipeError, SplitInfo, SplitSpeed, TimeoutConfig, UsbHostAllocator,
+    UsbHostController, UsbPipe, pipe,
 };
 use embassy_usb_driver::{EndpointInfo, EndpointType, Speed};
 
@@ -25,6 +25,14 @@ use crate::interrupt::{self};
 use crate::peripherals::USB;
 use crate::usb::EP_MEMORY_SIZE;
 use crate::{Peri, RegExt};
+
+/// Milliseconds a new connection must stay stable.
+const DEVICE_DEBOUNCE_STABLE: u64 = 100;
+/// Milliseconds before giving up on a bouncing connection.
+const DEVICE_DEBOUNCE_TIMEOUT: u64 = 2000;
+
+/// USB addresses 0 through 127, including the default address.
+const ADDRESS_COUNT: usize = 128;
 
 /// Root port reset drive time (USB 2.0 §7.1.7.5, TDRSTR).
 const ROOT_RESET_MS: u64 = 50;
@@ -51,9 +59,15 @@ const EPX_MAX_PIPES: usize = 16;
 /// NAK retry interval, stretched so a NAKing transfer cannot retry within the frame.
 #[cfg(feature = "rp2040")]
 const NAK_POLL_DELAY_YIELD: u16 = 300;
-/// NAK retry interval outside a yield.
-#[cfg(feature = "rp2040")]
-const NAK_POLL_DELAY_NORMAL: u16 = 16;
+/// Full-speed NAK retry interval outside a yield, in microseconds. Exceeds a NAKed retry (~6 us).
+const NAK_POLL_DELAY_FS: u16 = 8;
+/// Low-speed NAK retry interval outside a yield, in microseconds.
+const NAK_POLL_DELAY_LS: u16 = 16;
+
+/// Consecutive attempts of one EPX transaction that the device leaves without any
+/// answer before the transfer fails with [`PipeError::Timeout`]: the error count of
+/// three that OHCI and EHCI keep per transfer.
+const NO_RESPONSE_RETRIES: u8 = 3;
 
 /// Bits reserved per EPX pipe in [`EpxArbiter::error`].
 const EPX_ERROR_BITS: usize = 4;
@@ -87,6 +101,16 @@ impl From<EpxError> for PipeError {
         }
     }
 }
+
+/// The set of the addresses in `range`.
+fn addresses(range: core::ops::Range<u8>) -> AddressSet {
+    let mut set = AddressSet::new();
+    range.for_each(|addr| set.insert(addr));
+    set
+}
+
+/// Frame numbers wrap around at this (SOF_RD.COUNT).
+const FRAME_MASK: u16 = 0x7ff;
 
 /// Default control timeout, overriding the trait's 50 ms: devices may overrun the
 /// USB 2.0 §9.2.6.4 response requirement while configuring.
@@ -278,6 +302,14 @@ pub struct HostState {
     /// EPX arbitration. One lock keeps multi-field decisions consistent; it also masks
     /// the interrupt, so a re-entrant borrow cannot happen.
     arbiter: critical_section::Mutex<RefCell<EpxArbiter>>,
+    /// Per device address, bumped when the device is removed.
+    generation: critical_section::Mutex<RefCell<[u8; ADDRESS_COUNT]>>,
+}
+
+impl Default for HostState {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl HostState {
@@ -295,7 +327,31 @@ impl HostState {
             epx_wakers: [const { AtomicWaker::new() }; EPX_MAX_PIPES],
             used_blocks: critical_section::Mutex::new(Cell::new(0)),
             arbiter: critical_section::Mutex::new(RefCell::new(EpxArbiter::new())),
+            generation: critical_section::Mutex::new(RefCell::new([0; ADDRESS_COUNT])),
         }
+    }
+
+    fn generation(&self, addr: u8) -> u8 {
+        critical_section::with(|cs| {
+            self.generation
+                .borrow(cs)
+                .borrow()
+                .get(addr as usize)
+                .copied()
+                .unwrap_or(0)
+        })
+    }
+
+    /// Bump the generation of the devices at `addrs` and wake the pipes waiting on them.
+    fn devices_removed(&self, addrs: AddressSet) {
+        critical_section::with(|cs| {
+            let mut generations = self.generation.borrow(cs).borrow_mut();
+            for addr in addrs {
+                generations[addr as usize] = generations[addr as usize].wrapping_add(1);
+            }
+        });
+        EP_IN_WAKERS.iter().for_each(|waker| waker.wake());
+        self.wake_all_epx();
     }
 
     fn reset(&self) {
@@ -432,6 +488,10 @@ impl<'d, T: SealedHostInstance> Driver<'d, T> {
             #[cfg(feature = "_rp235x")]
             w.set_phy_iso(false);
         });
+        regs.nak_poll().write(|w| {
+            w.set_delay_fs(NAK_POLL_DELAY_FS);
+            w.set_delay_ls(NAK_POLL_DELAY_LS);
+        });
         regs.sie_ctrl().modify(|w| {
             w.set_sof_en(true);
             w.set_keep_alive_en(true);
@@ -474,8 +534,12 @@ pub struct Channel<'d, T: SealedHostInstance, E, D> {
     max_packet_size: u16,
     ep_addr: u8,
 
-    /// Interrupt endpoint poll interval
+    /// Interrupt endpoint poll interval, isochronous service interval, in frames.
     interval: u8,
+    /// Isochronous pipes: the frame of the next service interval.
+    next_frame: Option<u16>,
+    /// Isochronous pipes: the frame of the last transaction.
+    last_frame: Option<u16>,
 
     /// DATA0-DATA1 state
     pid: bool,
@@ -484,6 +548,11 @@ pub struct Channel<'d, T: SealedHostInstance, E, D> {
     timeout: TimeoutConfig,
     /// Per-transaction control response budget, or `None` outside a control transfer.
     control_timeout_us: Option<u64>,
+    /// [`HostState::generation`] of the device address at allocation.
+    generation: u8,
+    /// Bulk IN packet received after a short packet ended the previous read.
+    stash: [u8; 64],
+    stash_len: Option<u8>,
 }
 
 impl<'d, T: SealedHostInstance, E: pipe::Type, D: pipe::Direction> Channel<'d, T, E, D> {
@@ -531,7 +600,7 @@ impl<'d, T: SealedHostInstance, E: pipe::Type, D: pipe::Direction> Channel<'d, T
         if ep_info.ep_type == EndpointType::Interrupt {
             assert!(index > 0 && index < EP_COUNT);
         } else {
-            assert!(index >= EP_COUNT && index < EP_COUNT + EPX_MAX_PIPES);
+            assert!((EP_COUNT..EP_COUNT + EPX_MAX_PIPES).contains(&index));
         }
 
         Self {
@@ -546,11 +615,16 @@ impl<'d, T: SealedHostInstance, E: pipe::Type, D: pipe::Direction> Channel<'d, T
             max_packet_size: ep_info.max_packet_size,
             // The register carries the endpoint number; direction is configured separately.
             ep_addr: u8::from(ep_info.addr) & 0x0f,
-            interval: ep_info.interval_ms,
+            interval: ep_info.interval.frames().min(255) as u8,
             pid: false,
             pre,
             timeout: default_timeout(),
             control_timeout_us: None,
+            generation: T::host_state().generation(dev_addr),
+            stash: [0; 64],
+            stash_len: None,
+            next_frame: None,
+            last_frame: None,
         }
     }
 }
@@ -591,10 +665,12 @@ fn disarm_epx_yield<T: SealedHostInstance>() {
     {
         T::host_state().with_arbiter(|a| a.switch_requested = false);
         T::regs().inte().modify(|w| w.set_host_sof(false));
-        T::regs().nak_poll().write(|w| {
-            w.set_delay_fs(NAK_POLL_DELAY_NORMAL);
-            w.set_delay_ls(NAK_POLL_DELAY_NORMAL);
-        });
+        if T::regs().nak_poll().read().delay_fs() == NAK_POLL_DELAY_YIELD {
+            T::regs().nak_poll().write(|w| {
+                w.set_delay_fs(NAK_POLL_DELAY_FS);
+                w.set_delay_ls(NAK_POLL_DELAY_LS);
+            });
+        }
     }
 }
 
@@ -623,13 +699,17 @@ fn record_epx_error<T: SealedHostInstance>(error: EpxError) {
 /// transfer was stopped short; a packet landing as the stop takes effect stays with its owner.
 fn yield_epx<T: SealedHostInstance>(index: usize) -> bool {
     let state = T::host_state();
+    let regs = T::regs();
 
     // Sample after the stop. `full` is set by the processor when arming an OUT and by the
     // controller on a received IN, so what counts as "nothing moved" depends on direction.
     let buf_ctrl = T::dpram().ep_in_buffer_control(0);
     let bc = buf_ctrl.read();
-    let is_out = T::regs().sie_ctrl().read().send_data();
-    let completed = !bc.available(0) && if is_out { !bc.full(0) } else { bc.full(0) };
+    let is_out = regs.sie_ctrl().read().send_data();
+    let double_buffered = T::dpram_epx_control().read().double_buffered();
+    let completed = regs.sie_status().read().trans_complete()
+        || (0..if double_buffered { 2 } else { 1 })
+            .any(|buffer| !bc.available(buffer) && if is_out { !bc.full(buffer) } else { bc.full(buffer) });
 
     if completed {
         // The stop suppressed `trans_complete`, so report it in software and let the
@@ -640,9 +720,16 @@ fn yield_epx<T: SealedHostInstance>(index: usize) -> bool {
     }
 
     state.mark_epx_yielded(index);
+    // Resume round-robin from here.
+    if let Some(slot) = HostState::epx_slot(index) {
+        state.with_arbiter(|a| a.last = slot);
+    }
 
     // Nothing was transferred. Revoke the buffer before another pipe installs its own.
-    buf_ctrl.modify(|w| w.set_available(0, false));
+    buf_ctrl.modify(|w| {
+        w.set_available(0, false);
+        w.set_available(1, false);
+    });
     state.current_channel.store(0, Ordering::Release);
     state.wake_all_epx();
 
@@ -679,6 +766,8 @@ enum TransactionStatus {
     Complete,
     /// EPX was taken away at a NAK boundary; the caller should retry.
     NakYield,
+    /// The device did not answer (RX timeout); the caller may retry.
+    NoResponse,
     /// The software response budget expired.
     Timeout,
 }
@@ -746,6 +835,25 @@ impl<T: SealedHostInstance> TransactionGuard<T> {
         self.transaction_active = false;
         self.state.with_arbiter(|a| a.armed = false);
     }
+
+    /// Stop EPX while keeping its buffer controls available for the caller to inspect.
+    fn stop(&mut self) {
+        if !self.transaction_active {
+            return;
+        }
+
+        let regs = T::regs();
+        regs.sie_ctrl().modify(|w| w.set_stop_trans(true));
+        while regs.sie_ctrl().read().stop_trans() {}
+        regs.sie_status().write_clear(|w| {
+            w.set_trans_complete(true);
+            w.set_stall_rec(true);
+            w.set_rx_timeout(true);
+            w.set_rx_overflow(true);
+        });
+        regs.buff_status().write_clear(|w| w.0 = 0b11);
+        self.disarm();
+    }
 }
 
 impl<T: SealedHostInstance> Drop for TransactionGuard<T> {
@@ -754,18 +862,7 @@ impl<T: SealedHostInstance> Drop for TransactionGuard<T> {
         if selected == self.index || selected == 0 {
             // Any armed transaction must be stopped before the endpoint registers are
             // torn down below, or the SIE may still be driving the bus while they change.
-            if self.transaction_active {
-                let regs = T::regs();
-                regs.sie_ctrl().modify(|w| w.set_stop_trans(true));
-                while regs.sie_ctrl().read().stop_trans() {}
-                regs.sie_status().write_clear(|w| {
-                    w.set_trans_complete(true);
-                    w.set_stall_rec(true);
-                    w.set_rx_timeout(true);
-                    w.set_rx_overflow(true);
-                });
-                regs.buff_status().write_clear(|w| w.0 = 0b11);
-            }
+            self.stop();
             if let Some(slot) = HostState::epx_slot(self.index) {
                 self.state.with_arbiter(|a| a.last = slot);
 
@@ -779,10 +876,14 @@ impl<T: SealedHostInstance> Drop for TransactionGuard<T> {
             self.state.wake_all_epx();
 
             self.ep_control.modify(|w| {
+                w.set_double_buffered(false);
                 w.set_interrupt_per_buff(false);
                 w.set_enable(false);
             });
-            self.buffer_control.modify(|w| w.set_available(0, false));
+            self.buffer_control.modify(|w| {
+                w.set_available(0, false);
+                w.set_available(1, false);
+            });
         }
     }
 }
@@ -850,13 +951,17 @@ impl<'d, T: SealedHostInstance, E: pipe::Type, D: pipe::Direction> Channel<'d, T
         E::ep_type() == EndpointType::Interrupt
     }
 
-    /// Wait for buffer to be available
-    /// Returns stall status
-    async fn wait_available(&self) -> bool {
+    /// Wait for the buffer to be available, or fail if its device was removed.
+    async fn wait_available(&self) -> Result<(), PipeError> {
         trace!("CHANNEL {} WAIT AVAILABLE", self.index);
         poll_fn(|cx| {
             // Both IN and OUT endpoints use IN registers on rp2040 in host mode
             self.waker().register(cx.waker());
+
+            // Disconnected since allocation: this transfer can never complete.
+            if T::host_state().generation(self.dev_addr) != self.generation {
+                return Poll::Ready(Err(PipeError::Disconnected));
+            }
 
             let reg = self.buffer_control().read();
 
@@ -868,7 +973,7 @@ impl<'d, T: SealedHostInstance, E: pipe::Type, D: pipe::Direction> Channel<'d, T
             // FIXME: Stall derived from other place
             match reg.available(0) {
                 true => Poll::Pending,
-                false => Poll::Ready(false),
+                false => Poll::Ready(Ok(())),
             }
         })
         .await
@@ -898,7 +1003,7 @@ impl<'d, T: SealedHostInstance, E: pipe::Type, D: pipe::Direction> Channel<'d, T
         }
     }
 
-    async fn wait_ready_for_transaction(&self) {
+    async fn wait_ready_for_transaction(&self) -> Result<(), PipeError> {
         trace!("CHANNEL {} WAIT READY", self.index);
 
         // Join the queue for EPX. Dropped with this future, cancelled or not.
@@ -907,13 +1012,18 @@ impl<'d, T: SealedHostInstance, E: pipe::Type, D: pipe::Direction> Channel<'d, T
         poll_fn(|cx| {
             self.waker().register(cx.waker());
 
+            // A removed device fails even while EPX is busy.
+            if T::host_state().generation(self.dev_addr) != self.generation {
+                return Poll::Ready(Err(PipeError::Disconnected));
+            }
+
             if self.is_ready_for_transaction() {
                 #[cfg(feature = "_rp235x")]
                 if !Self::is_interrupt() {
                     disarm_epx_yield::<T>();
                 }
 
-                return Poll::Ready(());
+                return Poll::Ready(Ok(()));
             }
 
             trace!("CHANNEL {} EPX contention: request yield", self.index);
@@ -921,23 +1031,29 @@ impl<'d, T: SealedHostInstance, E: pipe::Type, D: pipe::Direction> Channel<'d, T
 
             Poll::Pending
         })
-        .await;
+        .await?;
 
         // Once this pipe owns EPX, wait for its transfer buffer to be free.
-        self.wait_available().await;
+        self.wait_available().await
     }
 
-    // FIXME: RX Timeout with LS device on hub
     /// Start transaction and wait it to be complete
     async fn wait_transaction(&self) -> Result<TransactionStatus, PipeError> {
         assert!(!Self::is_interrupt());
         let regs = T::regs();
 
+        // A device that does not answer raises RX_TIMEOUT, and the controller retries
+        // the token for as long as it is left to: without it the transaction never
+        // ends. Low-speed devices behind a hub (PRE) raise none on their own, on
+        // RP2040 as on RP2350.
+        // Left over from an earlier transaction.
+        regs.sie_status().write_clear(|w| w.set_rx_timeout(true));
+
         // Enable error and cplt interrupts
         regs.inte().modify(|w| {
             w.set_trans_complete(true);
             w.set_stall(true);
-            w.set_error_rx_timeout(false);
+            w.set_error_rx_timeout(true);
             w.set_error_rx_overflow(true);
             w.set_error_crc(true);
             w.set_error_bit_stuff(true);
@@ -962,9 +1078,13 @@ impl<'d, T: SealedHostInstance, E: pipe::Type, D: pipe::Direction> Channel<'d, T
         }
 
         trace!("CHANNEL {} WAIT TRANSACTION", self.index);
-        let res = poll_fn(|cx| {
+        poll_fn(|cx| {
             self.waker().register(cx.waker());
 
+            // Removed low-speed devices behind a hub never time out.
+            if T::host_state().generation(self.dev_addr) != self.generation {
+                return Poll::Ready(Err(PipeError::Disconnected));
+            }
             if let Some(error) = T::host_state().take_epx_error(self.epx_slot()) {
                 return Poll::Ready(Err(error));
             }
@@ -988,11 +1108,13 @@ impl<'d, T: SealedHostInstance, E: pipe::Type, D: pipe::Direction> Channel<'d, T
                 regs.sie_status().write_clear(|w| w.set_rx_overflow(true));
                 return Poll::Ready(Err(PipeError::BufferOverflow));
             }
+            if stat.rx_timeout() {
+                regs.sie_status().write_clear(|w| w.set_rx_timeout(true));
+                return Poll::Ready(Ok(TransactionStatus::NoResponse));
+            }
             Poll::Pending
         })
-        .await;
-
-        res
+        .await
     }
 
     /// Mark this channel as currently used and configure endpoint type
@@ -1039,6 +1161,7 @@ impl<'d, T: SealedHostInstance, E: pipe::Type, D: pipe::Direction> Channel<'d, T
 
             self.ep_control().modify(|w| {
                 w.set_enable(true);
+                w.set_double_buffered(false);
                 w.set_interrupt_per_buff(true);
                 w.set_buffer_address(self.buf.addr);
 
@@ -1108,6 +1231,7 @@ impl<'d, T: SealedHostInstance, E: pipe::Type, D: pipe::Direction> Channel<'d, T
             w.set_send_data(false);
             w.set_receive_data(false);
             w.set_send_setup(true);
+            w.set_sof_sync(false);
         });
     }
 
@@ -1154,7 +1278,7 @@ impl<'d, T: SealedHostInstance, E: pipe::Type, D: pipe::Direction> Channel<'d, T
 
     /// Read one packet from a dedicated interrupt endpoint.
     async fn interrupt_in_read(&mut self, buf: &mut [u8]) -> Result<usize, PipeError> {
-        self.wait_ready_for_transaction().await;
+        self.wait_ready_for_transaction().await?;
         self.set_current();
         self.settle_interrupt_toggle();
         let mut guard = self.interrupt_transfer_guard();
@@ -1168,13 +1292,13 @@ impl<'d, T: SealedHostInstance, E: pipe::Type, D: pipe::Direction> Channel<'d, T
             // Already armed, so the controller owns the buffer and may fill it at
             // any moment. Writing to it here would race that; just wait.
             trace!("CHANNEL {} WAIT FOR INTERRUPT", self.index);
-            self.wait_available().await;
+            self.wait_available().await?;
         } else {
             // Idle: not armed and holding nothing, so the controller cannot be
             // touching the buffer and it is safe to program.
             trace!("CHANNEL {} ARM INTERRUPT", self.index);
             self.interrupt_reload();
-            self.wait_available().await;
+            self.wait_available().await?;
         }
 
         let rx_len = self.buffer_control().read().length(0) as usize;
@@ -1192,7 +1316,7 @@ impl<'d, T: SealedHostInstance, E: pipe::Type, D: pipe::Direction> Channel<'d, T
 
     /// Write to a dedicated interrupt endpoint, one packet per poll.
     async fn interrupt_out_write(&mut self, buf: &[u8], ensure_transaction_end: bool) -> Result<(), PipeError> {
-        self.wait_ready_for_transaction().await;
+        self.wait_ready_for_transaction().await?;
         self.set_current();
         self.settle_interrupt_toggle();
         let mut guard = self.interrupt_transfer_guard();
@@ -1204,7 +1328,7 @@ impl<'d, T: SealedHostInstance, E: pipe::Type, D: pipe::Direction> Channel<'d, T
         loop {
             trace!("CHANNEL {} ARM INTERRUPT OUT", self.index);
             packet = self.interrupt_send(&buf[count..]);
-            self.wait_available().await;
+            self.wait_available().await?;
             self.advance_pid();
             count += packet;
             if count >= buf.len() {
@@ -1215,7 +1339,7 @@ impl<'d, T: SealedHostInstance, E: pipe::Type, D: pipe::Direction> Channel<'d, T
         if ensure_transaction_end && packet == self.max_packet_size as usize {
             trace!("CHANNEL {} ARM INTERRUPT OUT ZLP", self.index);
             self.interrupt_send(&[]);
-            self.wait_available().await;
+            self.wait_available().await?;
             self.advance_pid();
         }
 
@@ -1227,6 +1351,7 @@ impl<'d, T: SealedHostInstance, E: pipe::Type, D: pipe::Direction> Channel<'d, T
     ///
     fn set_data_in(&mut self, len: u16, pid: bool) {
         assert!(E::ep_type() != EndpointType::Interrupt);
+        let sof_sync = self.iso_sof_sync();
         let pid = if E::ep_type() == EndpointType::Isochronous {
             false
         } else {
@@ -1246,6 +1371,7 @@ impl<'d, T: SealedHostInstance, E: pipe::Type, D: pipe::Direction> Channel<'d, T
             w.set_send_data(false);
             w.set_send_setup(false);
             w.set_receive_data(true);
+            w.set_sof_sync(sof_sync);
         });
     }
 
@@ -1253,19 +1379,20 @@ impl<'d, T: SealedHostInstance, E: pipe::Type, D: pipe::Direction> Channel<'d, T
     /// Returns count of copied bytes
     fn set_data_out(&mut self, data: &[u8], pid: bool) -> usize {
         assert!(E::ep_type() != EndpointType::Interrupt);
+        let sof_sync = self.iso_sof_sync();
         let pid = if E::ep_type() == EndpointType::Isochronous {
             false
         } else {
             pid
         };
 
-        let chunk = if data.len() > 0 {
+        let chunk = if !data.is_empty() {
             data.chunks(self.max_packet_size as _).next().unwrap()
         } else {
             &[]
         };
 
-        self.buf.write(&chunk);
+        self.buf.write(chunk);
 
         self.write_buffer_control(|w| {
             w.set_available(0, true);
@@ -1280,6 +1407,7 @@ impl<'d, T: SealedHostInstance, E: pipe::Type, D: pipe::Direction> Channel<'d, T
             w.set_send_data(true);
             w.set_send_setup(false);
             w.set_receive_data(false);
+            w.set_sof_sync(sof_sync);
         });
 
         chunk.len()
@@ -1294,7 +1422,7 @@ impl<'d, T: SealedHostInstance, E: pipe::Type, D: pipe::Direction> Channel<'d, T
     /// Clear buffer interrupt bit
     fn clear_sie_status(&self) {
         if Self::is_interrupt() {
-            T::regs().buff_status().write_clear(|w| w.0 = 0b11 << self.index * 2);
+            T::regs().buff_status().write_clear(|w| w.0 = 0b11 << (self.index * 2));
         } else {
             T::regs().buff_status().write_clear(|w| w.0 = 0b11);
         }
@@ -1302,13 +1430,15 @@ impl<'d, T: SealedHostInstance, E: pipe::Type, D: pipe::Direction> Channel<'d, T
 
     /// Claim EPX and run one transaction on it. `arm` programs the buffer once this
     /// pipe owns the endpoint.
-    async fn run_transaction(&mut self, mut arm: impl FnMut(&mut Self)) -> Result<(), PipeError> {
+    /// Returns the received length, read while owning EPX.
+    async fn run_transaction(&mut self, mut arm: impl FnMut(&mut Self)) -> Result<u16, PipeError> {
         let deadline = self
             .control_timeout_us
             .map(|us| embassy_time::Instant::now() + embassy_time::Duration::from_micros(us));
 
+        let mut no_response = 0;
         loop {
-            self.wait_ready_for_transaction().await;
+            self.wait_ready_for_transaction().await?;
             self.set_current();
             let mut guard = self.transaction_guard();
 
@@ -1327,15 +1457,28 @@ impl<'d, T: SealedHostInstance, E: pipe::Type, D: pipe::Direction> Channel<'d, T
             // outcome leaves the guard armed and its `Drop` issues STOP_TRANS.
             match result? {
                 TransactionStatus::Complete => {
+                    let length = self.buffer_control().read().length(0);
                     guard.disarm();
-                    return Ok(());
+                    return Ok(length);
                 }
                 // Isochronous data is only valid in its own frame, so a yielded
                 // transfer is dropped rather than replayed later.
                 TransactionStatus::NakYield if E::ep_type() == EndpointType::Isochronous => {
                     return Err(PipeError::Canceled);
                 }
-                TransactionStatus::NakYield => {}
+                // A NAK is an answer: the silent attempts start over.
+                TransactionStatus::NakYield => no_response = 0,
+                TransactionStatus::NoResponse if E::ep_type() == EndpointType::Isochronous => {
+                    return Err(PipeError::Timeout);
+                }
+                // Retried like a NAK, EPX handed over in between; the guard stops the
+                // transaction, which the controller would otherwise retry for good.
+                TransactionStatus::NoResponse => {
+                    no_response += 1;
+                    if no_response >= NO_RESPONSE_RETRIES {
+                        return Err(PipeError::Timeout);
+                    }
+                }
                 TransactionStatus::Timeout => {
                     guard.disarm();
                     return Err(PipeError::Timeout);
@@ -1349,9 +1492,7 @@ impl<'d, T: SealedHostInstance, E: pipe::Type, D: pipe::Direction> Channel<'d, T
 
     /// Receive one packet, returning its length.
     async fn transfer_in_packet(&mut self, len: u16, pid: bool) -> Result<usize, PipeError> {
-        self.run_transaction(|s| s.set_data_in(len, pid)).await?;
-
-        Ok(self.buffer_control().read().length(0) as usize)
+        Ok(self.run_transaction(|s| s.set_data_in(len, pid)).await? as usize)
     }
 
     /// Send one packet, returning how much of `data` it carried.
@@ -1364,11 +1505,14 @@ impl<'d, T: SealedHostInstance, E: pipe::Type, D: pipe::Direction> Channel<'d, T
 
     /// Read over EPX until the caller's buffer fills or the device sends a short packet.
     async fn epx_read(&mut self, buf: &mut [u8]) -> Result<usize, PipeError> {
+        self.wait_service_interval().await;
         let mut count: usize = 0;
-        let res = loop {
+        loop {
             trace!("CHANNEL {} START READ, len = {}", self.index, buf.len());
-            let packet_len = core::cmp::min(buf.len() - count, self.max_packet_size as usize);
-            let rx_len = self.transfer_in_packet(packet_len as u16, self.pid).await?;
+            // Room for a whole packet, whatever is left of `buf`: the controller cuts a packet
+            // to the buffer length without telling, so a packet too long for `buf` would be
+            // returned truncated.
+            let rx_len = self.transfer_in_packet(self.max_packet_size, self.pid).await?;
             self.advance_pid();
 
             let free = &mut buf[count..];
@@ -1383,18 +1527,19 @@ impl<'d, T: SealedHostInstance, E: pipe::Type, D: pipe::Direction> Channel<'d, T
 
             // If transfer is smaller than max_packet_size, we are done
             // If we have read buf.len() bytes, we are done
-            if count == buf.len() || rx_len < self.max_packet_size as usize {
+            // An isochronous transfer is the one packet of a service interval.
+            if count == buf.len() || rx_len < self.max_packet_size as usize || E::ep_type() == EndpointType::Isochronous
+            {
                 break Ok(count);
             }
-        };
-
-        res
+        }
     }
 
     /// Write over EPX until the caller's buffer is drained.
     async fn epx_write(&mut self, buf: &[u8], ensure_transaction_end: bool) -> Result<(), PipeError> {
+        self.wait_service_interval().await;
         let mut count = 0;
-        let res = loop {
+        loop {
             trace!("CHANNEL {} START WRITE", self.index);
             let packet = self.transfer_out_packet(&buf[count..], self.pid).await?;
             self.advance_pid();
@@ -1403,8 +1548,13 @@ impl<'d, T: SealedHostInstance, E: pipe::Type, D: pipe::Direction> Channel<'d, T
 
             count += packet;
 
-            if count == buf.len() {
-                if packet == self.max_packet_size as usize && ensure_transaction_end {
+            // An isochronous transfer is the one packet of a service interval, and has no end
+            // to mark.
+            if count == buf.len() || E::ep_type() == EndpointType::Isochronous {
+                if packet == self.max_packet_size as usize
+                    && ensure_transaction_end
+                    && E::ep_type() != EndpointType::Isochronous
+                {
                     trace!("CHANNEL {} START ZLP WRITE", self.index);
                     self.transfer_out_packet(&[], self.pid).await?;
                     self.advance_pid();
@@ -1412,9 +1562,59 @@ impl<'d, T: SealedHostInstance, E: pipe::Type, D: pipe::Direction> Channel<'d, T
                 }
                 break Ok(());
             }
-        };
+        }
+    }
 
-        res
+    /// Whether the isochronous transaction about to start must wait for the next SOF, and
+    /// records the frame it goes out in.
+    ///
+    /// An isochronous pipe has one transaction per frame at most, and one that starts late in
+    /// a frame runs into its SOF: the controller only keeps transactions of up to 64 bytes
+    /// clear of it (RP2040 datasheet §4.1.2.9). So it waits for the SOF, unless the pipe
+    /// sends every frame and its last transaction was in the previous one. Then this one
+    /// starts right after that one, early in the frame, and doesn't wait: other EPX pipes,
+    /// like the other direction of an audio stream, can then use the same frame.
+    ///
+    /// Reading the frame number acknowledges the SOF interrupt on RP2040, which only delays
+    /// an EPX yield by a frame.
+    fn iso_sof_sync(&mut self) -> bool {
+        if E::ep_type() != EndpointType::Isochronous {
+            return false;
+        }
+        let now = T::regs().sof_rd().read().count() & FRAME_MASK;
+        let sync = self.interval > 1 || self.last_frame != Some(now.wrapping_sub(1) & FRAME_MASK);
+        self.last_frame = Some(if sync { now.wrapping_add(1) & FRAME_MASK } else { now });
+        sync
+    }
+
+    /// Isochronous pipes with a service interval longer than a frame: waits for the frame
+    /// before the next service interval, so the transaction, which waits for the SOF, goes out
+    /// in it.
+    ///
+    /// A transaction goes out in every `2^(bInterval-1)` frames (USB 2.0 §5.6.4), not in the
+    /// frames in between. If the caller is late, the transaction goes out in the next service
+    /// interval, keeping their phase.
+    async fn wait_service_interval(&mut self) {
+        let interval = u16::from(self.interval);
+        if E::ep_type() != EndpointType::Isochronous || interval <= 1 {
+            return;
+        }
+        loop {
+            let now = T::regs().sof_rd().read().count() & FRAME_MASK;
+            let target = *self.next_frame.get_or_insert(now.wrapping_add(1) & FRAME_MASK);
+            let ahead = target.wrapping_sub(now) & FRAME_MASK;
+            if ahead == 1 {
+                self.next_frame = Some(target.wrapping_add(interval) & FRAME_MASK);
+                return;
+            }
+            if ahead == 0 || ahead > FRAME_MASK / 2 {
+                // Missed it: the next one, as many intervals later as it takes.
+                let late = now.wrapping_sub(target) & FRAME_MASK;
+                self.next_frame = Some(target.wrapping_add((late / interval + 1) * interval) & FRAME_MASK);
+                continue;
+            }
+            embassy_time::Timer::after_micros(u64::from(ahead - 2) * 1000 + 250).await;
+        }
     }
 
     /// Send SETUP packet
@@ -1446,6 +1646,385 @@ impl<'d, T: SealedHostInstance, E: pipe::Type, D: pipe::Direction> Channel<'d, T
     }
 }
 
+// EPX bulk transfers use two alternating buffers.
+enum BulkEvent {
+    Progress,
+    Complete,
+    NakYield,
+    NoResponse,
+}
+
+struct BulkPipeline {
+    packets: [Option<usize>; 2],
+    prepare: usize,
+    retire: usize,
+    queued: usize,
+    pid: bool,
+    zlp_queued: bool,
+}
+
+impl BulkPipeline {
+    fn new(queued: usize, pid: bool, zlp_queued: bool) -> Self {
+        Self {
+            packets: [None; 2],
+            prepare: 0,
+            retire: 0,
+            queued,
+            pid,
+            zlp_queued,
+        }
+    }
+
+    fn armed(&self) -> usize {
+        self.packets.iter().filter(|packet| packet.is_some()).count()
+    }
+
+    fn retire_head(&mut self) -> usize {
+        let len = self.packets[self.retire].take().unwrap();
+        self.retire ^= 1;
+        len
+    }
+}
+
+impl<'d, T: SealedHostInstance, E: pipe::Type, D: pipe::Direction> Channel<'d, T, E, D> {
+    async fn open_bulk_pipeline(&mut self) -> Result<TransactionGuard<T>, PipeError> {
+        self.wait_ready_for_transaction().await?;
+        self.set_current();
+        self.ep_control().modify(|w| w.set_double_buffered(true));
+        // Start at buffer 0 on every attempt.
+        self.buffer_control().write(|w| {
+            w.0 = 0;
+            w.set_reset(true);
+        });
+        Ok(self.transaction_guard())
+    }
+
+    fn arm_bulk_buffer(&mut self, buffer: usize, data: Option<&[u8]>, len: usize, pid: bool, last: bool) {
+        debug_assert_eq!(E::ep_type(), EndpointType::Bulk);
+        debug_assert!(buffer < 2);
+        debug_assert!(len <= self.max_packet_size as usize);
+
+        if let Some(data) = data {
+            self.buf.write_at(buffer * EPX_BLOCK_SIZE, data);
+        }
+
+        let fill = |w: &mut rp_pac::usb_dpram::regs::EpBufferControl| {
+            w.0 = 0;
+            w.set_pid(0, pid);
+            w.set_full(0, data.is_some());
+            w.set_length(0, len as u16);
+            w.set_last(0, last);
+        };
+        self.write_buffer_half(buffer, fill);
+        cortex_m::asm::delay(USB_CLOCK_DELAY_CYCLES);
+        self.write_buffer_half(buffer, |w| {
+            fill(w);
+            w.set_available(0, true);
+        });
+    }
+
+    /// Preserve the other half, which the controller may update concurrently.
+    fn write_buffer_half(&self, buffer: usize, f: impl FnOnce(&mut rp_pac::usb_dpram::regs::EpBufferControl)) {
+        let mut value = rp_pac::usb_dpram::regs::EpBufferControl(0);
+        f(&mut value);
+        let ptr = self.buffer_control().as_ptr() as *mut u16;
+        // SAFETY: `buffer` is 0 or 1, and the register has two aligned 16-bit halves.
+        unsafe { ptr.add(buffer).write_volatile(value.0 as u16) };
+    }
+
+    fn fill_bulk_buffers(&mut self, p: &mut BulkPipeline, data: Option<&[u8]>, total: usize, need_zlp: bool) {
+        while p.armed() < 2 && (p.queued < total || (need_zlp && !p.zlp_queued)) {
+            let packet_len = (total - p.queued).min(self.max_packet_size as usize);
+            let zlp = packet_len == 0;
+            let last = p.queued + packet_len == total && (!need_zlp || zlp);
+            let packet = data.map(|data| &data[p.queued..p.queued + packet_len]);
+            // An IN buffer has room for a whole packet: the controller cuts a packet to the
+            // buffer length without telling, so a packet too long for the rest of the
+            // transfer would be returned truncated.
+            let buffer_len = if data.is_some() {
+                packet_len
+            } else {
+                self.max_packet_size as usize
+            };
+
+            self.arm_bulk_buffer(p.prepare, packet, buffer_len, p.pid, last);
+            p.packets[p.prepare] = Some(packet_len);
+            p.queued += packet_len;
+            p.zlp_queued |= zlp;
+            p.pid = !p.pid;
+            p.prepare ^= 1;
+        }
+    }
+
+    fn start_bulk_transfer(&self) {
+        let is_out = D::is_out();
+        let regs = T::regs();
+        regs.sie_status().write_clear(|w| {
+            w.set_trans_complete(true);
+            w.set_stall_rec(true);
+            w.set_rx_timeout(true);
+            w.set_rx_overflow(true);
+        });
+        regs.buff_status().write_clear(|w| w.0 = 0b11);
+        regs.inte().modify(|w| {
+            w.set_trans_complete(true);
+            w.set_stall(true);
+            w.set_error_rx_timeout(true);
+            w.set_error_rx_overflow(true);
+            w.set_error_crc(true);
+            w.set_error_bit_stuff(true);
+            w.set_error_data_seq(true);
+        });
+        regs.sie_ctrl().modify(|w| {
+            w.set_send_data(is_out);
+            w.set_send_setup(false);
+            w.set_receive_data(!is_out);
+            w.set_sof_sync(false);
+        });
+        cortex_m::asm::delay(SIE_START_DELAY_CYCLES);
+        regs.sie_ctrl().modify(|w| w.set_start_trans(true));
+    }
+
+    fn bulk_buffer_done(&self, p: &BulkPipeline, buffer: usize) -> bool {
+        Self::bulk_buffer_done_in(self.buffer_control().read(), p, buffer)
+    }
+
+    fn bulk_buffer_done_in(control: rp_pac::usb_dpram::regs::EpBufferControl, p: &BulkPipeline, buffer: usize) -> bool {
+        p.packets[buffer].is_some() && !control.available(buffer) && control.full(buffer) != D::is_out()
+    }
+
+    /// Keep a retired buffer from looking complete during EPX handoff.
+    fn mark_bulk_buffer_idle(&self, buffer: usize) {
+        self.write_buffer_half(buffer, |w| w.set_full(0, D::is_out()));
+    }
+
+    /// Account for packets completed before an error.
+    fn retire_completed(&mut self, p: &mut BulkPipeline) {
+        while self.bulk_buffer_done(p, p.retire) {
+            self.stash_len = None;
+            self.mark_bulk_buffer_idle(p.retire);
+            p.retire_head();
+            self.advance_pid();
+        }
+    }
+
+    async fn wait_bulk_event(&self, p: &BulkPipeline) -> Result<BulkEvent, PipeError> {
+        let regs = T::regs();
+        poll_fn(|cx| {
+            self.waker().register(cx.waker());
+
+            // Yield if EPX was handed to another pipe.
+            if T::host_state().current_channel.load(Ordering::Acquire) != self.index {
+                T::host_state().take_epx_yielded(self.epx_slot());
+                return Poll::Ready(Ok(BulkEvent::NakYield));
+            }
+
+            // The device was removed: NAKs from it would otherwise be retried forever.
+            if T::host_state().generation(self.dev_addr) != self.generation {
+                return Poll::Ready(Err(PipeError::Disconnected));
+            }
+            // A STALL hands the armed buffer back as if it got a zero-length packet: check
+            // for it before the buffers.
+            if regs.sie_status().read().stall_rec() {
+                regs.sie_status().write_clear(|w| w.set_stall_rec(true));
+                return Poll::Ready(Err(PipeError::Stall));
+            }
+            if let Some(error) = T::host_state().take_epx_error(self.epx_slot()) {
+                return Poll::Ready(Err(error));
+            }
+
+            // Buffers must complete in order. Both from one read: the controller can complete
+            // both in between two.
+            let control = self.buffer_control().read();
+            if Self::bulk_buffer_done_in(control, p, p.retire) {
+                return Poll::Ready(Ok(BulkEvent::Progress));
+            }
+            if Self::bulk_buffer_done_in(control, p, p.retire ^ 1) {
+                return Poll::Ready(Err(PipeError::BadResponse));
+            }
+
+            // Yield after collecting buffers completed at stop.
+            if self.take_nak_yield() || T::host_state().take_epx_completed(self.epx_slot()) {
+                return Poll::Ready(Ok(BulkEvent::NakYield));
+            }
+
+            let status = regs.sie_status().read();
+            if status.trans_complete() {
+                regs.sie_status().write_clear(|w| w.set_trans_complete(true));
+                return Poll::Ready(Ok(BulkEvent::Complete));
+            }
+            if status.stall_rec() {
+                regs.sie_status().write_clear(|w| w.set_stall_rec(true));
+                return Poll::Ready(Err(PipeError::Stall));
+            }
+            if status.rx_overflow() {
+                regs.sie_status().write_clear(|w| w.set_rx_overflow(true));
+                return Poll::Ready(Err(PipeError::BufferOverflow));
+            }
+            if status.rx_timeout() {
+                regs.sie_status().write_clear(|w| w.set_rx_timeout(true));
+                return Poll::Ready(Ok(BulkEvent::NoResponse));
+            }
+
+            Poll::Pending
+        })
+        .await
+    }
+
+    async fn next_bulk_event(
+        &mut self,
+        p: &mut BulkPipeline,
+        guard: &mut TransactionGuard<T>,
+    ) -> Result<BulkEvent, PipeError> {
+        match self.wait_bulk_event(p).await {
+            Ok(BulkEvent::NoResponse) => {
+                guard.stop();
+                Ok(BulkEvent::NoResponse)
+            }
+            Ok(event) => Ok(event),
+            Err(error) => {
+                guard.stop();
+                self.retire_completed(p);
+                Err(error)
+            }
+        }
+    }
+
+    /// `buf[..done]` is already filled.
+    async fn bulk_read(&mut self, buf: &mut [u8], mut done: usize) -> Result<usize, PipeError> {
+        debug_assert_eq!(E::ep_type(), EndpointType::Bulk);
+        debug_assert!(done < buf.len());
+
+        let mut no_response = 0;
+        loop {
+            let mut guard = self.open_bulk_pipeline().await?;
+            let mut pipeline = BulkPipeline::new(done, self.pid, false);
+
+            self.fill_bulk_buffers(&mut pipeline, None, buf.len(), false);
+            guard.arm();
+            self.start_bulk_transfer();
+
+            loop {
+                let event = self.next_bulk_event(&mut pipeline, &mut guard).await?;
+                if matches!(event, BulkEvent::NakYield) {
+                    no_response = 0;
+                    break;
+                }
+
+                while self.bulk_buffer_done(&pipeline, pipeline.retire) {
+                    self.stash_len = None;
+                    let received = self.buffer_control().read().length(pipeline.retire) as usize;
+                    if received > buf.len() - done {
+                        return Err(PipeError::BufferOverflow);
+                    }
+                    self.buf
+                        .read_at(pipeline.retire * EPX_BLOCK_SIZE, &mut buf[done..done + received]);
+                    self.mark_bulk_buffer_idle(pipeline.retire);
+                    pipeline.retire_head();
+                    done += received;
+                    self.advance_pid();
+                    no_response = 0;
+
+                    // The sibling may contain the next transfer's first packet.
+                    if received < self.max_packet_size as usize {
+                        guard.stop();
+                        if self.bulk_buffer_done(&pipeline, pipeline.retire) {
+                            let len = self.buffer_control().read().length(pipeline.retire) as usize;
+                            self.buf
+                                .read_at(pipeline.retire * EPX_BLOCK_SIZE, &mut self.stash[..len]);
+                            self.stash_len = Some(len as u8);
+                            self.mark_bulk_buffer_idle(pipeline.retire);
+                            self.advance_pid();
+                        }
+
+                        return Ok(done);
+                    }
+                }
+
+                if matches!(event, BulkEvent::NoResponse) {
+                    if done == buf.len() {
+                        return Ok(done);
+                    }
+                    no_response += 1;
+                    if no_response >= NO_RESPONSE_RETRIES {
+                        return Err(PipeError::Timeout);
+                    }
+                    break;
+                }
+
+                if matches!(event, BulkEvent::Complete) {
+                    guard.disarm();
+
+                    return Ok(done);
+                }
+
+                self.fill_bulk_buffers(&mut pipeline, None, buf.len(), false);
+            }
+
+            drop(guard);
+            embassy_futures::yield_now().await;
+        }
+    }
+
+    async fn bulk_write(&mut self, buf: &[u8], ensure_transaction_end: bool) -> Result<(), PipeError> {
+        debug_assert_eq!(E::ep_type(), EndpointType::Bulk);
+
+        let need_zlp = ensure_transaction_end && buf.len().is_multiple_of(self.max_packet_size as usize);
+        debug_assert!(buf.len() > self.max_packet_size as usize || need_zlp);
+
+        let mut done = 0;
+        let mut no_response = 0;
+        // A yield revokes an armed ZLP.
+        let mut zlp_done = false;
+        loop {
+            let mut guard = self.open_bulk_pipeline().await?;
+            let mut pipeline = BulkPipeline::new(done, self.pid, zlp_done);
+
+            self.fill_bulk_buffers(&mut pipeline, Some(buf), buf.len(), need_zlp);
+            guard.arm();
+            self.start_bulk_transfer();
+
+            loop {
+                let event = self.next_bulk_event(&mut pipeline, &mut guard).await?;
+                if matches!(event, BulkEvent::NakYield) {
+                    no_response = 0;
+                    break;
+                }
+
+                while self.bulk_buffer_done(&pipeline, pipeline.retire) {
+                    self.mark_bulk_buffer_idle(pipeline.retire);
+                    let sent = pipeline.retire_head();
+                    zlp_done |= sent == 0;
+                    done += sent;
+                    self.advance_pid();
+                    no_response = 0;
+                }
+
+                if matches!(event, BulkEvent::NoResponse) {
+                    if done == buf.len() && (!need_zlp || zlp_done) {
+                        return Ok(());
+                    }
+                    no_response += 1;
+                    if no_response >= NO_RESPONSE_RETRIES {
+                        return Err(PipeError::Timeout);
+                    }
+                    break;
+                }
+
+                if matches!(event, BulkEvent::Complete) {
+                    guard.disarm();
+                    return Ok(());
+                }
+
+                self.fill_bulk_buffers(&mut pipeline, Some(buf), buf.len(), need_zlp);
+            }
+
+            drop(guard);
+            embassy_futures::yield_now().await;
+        }
+    }
+}
+
 impl<'d, T: SealedHostInstance, E: pipe::Type, D: pipe::Direction> UsbPipe<E, D> for Channel<'d, T, E, D> {
     async fn control_in(&mut self, setup: &[u8; 8], buf: &mut [u8]) -> Result<usize, PipeError>
     where
@@ -1466,7 +2045,8 @@ impl<'d, T: SealedHostInstance, E: pipe::Type, D: pipe::Direction> UsbPipe<E, D>
             } else {
                 0
             };
-            self.control_status(false).await?;
+            // No data stage, status stage is IN (USB 2.0 §8.5.3).
+            self.control_status(length == 0).await?;
             Ok(read)
         }
         .await;
@@ -1503,8 +2083,24 @@ impl<'d, T: SealedHostInstance, E: pipe::Type, D: pipe::Direction> UsbPipe<E, D>
     where
         D: pipe::IsIn,
     {
+        let is_bulk_in = E::ep_type() == EndpointType::Bulk && !D::is_out();
+        if is_bulk_in && let Some(len) = self.stash_len {
+            let len = usize::from(len);
+            if len > buf.len() {
+                return Err(PipeError::BufferOverflow);
+            }
+            buf[..len].copy_from_slice(&self.stash[..len]);
+            if len < self.max_packet_size as usize || len == buf.len() {
+                self.stash_len = None;
+                return Ok(len);
+            }
+            return self.bulk_read(buf, len).await;
+        }
+
         if Self::is_interrupt() {
             self.interrupt_in_read(buf).await
+        } else if is_bulk_in && buf.len() > self.max_packet_size as usize {
+            self.bulk_read(buf, 0).await
         } else {
             self.epx_read(buf).await
         }
@@ -1516,6 +2112,12 @@ impl<'d, T: SealedHostInstance, E: pipe::Type, D: pipe::Direction> UsbPipe<E, D>
     {
         if Self::is_interrupt() {
             self.interrupt_out_write(buf, ensure_transaction_end).await
+        } else if E::ep_type() == EndpointType::Bulk
+            && !D::is_in()
+            && (buf.len() > self.max_packet_size as usize
+                || (ensure_transaction_end && buf.len() == self.max_packet_size as usize))
+        {
+            self.bulk_write(buf, ensure_transaction_end).await
         } else {
             self.epx_write(buf, ensure_transaction_end).await
         }
@@ -1527,6 +2129,7 @@ impl<'d, T: SealedHostInstance, E: pipe::Type, D: pipe::Direction> UsbPipe<E, D>
 
     fn reset_data_toggle(&mut self) {
         self.pid = false;
+        self.stash_len = None;
         if Self::is_interrupt() {
             T::host_state().interrupt_pipes.clear_toggle_owed(self.index);
         }
@@ -1636,6 +2239,10 @@ fn free_epx_mem(state: &HostState, addr: u16, len: u16) {
 impl<'d, T: SealedHostInstance> UsbHostAllocator<'d> for Allocator<'d, T> {
     type Pipe<E: pipe::Type, D: pipe::Direction> = Channel<'d, T, E, D>;
 
+    fn device_removed(&self, addrs: AddressSet) {
+        T::host_state().devices_removed(addrs);
+    }
+
     fn alloc_pipe<E: pipe::Type, D: pipe::Direction>(
         &self,
         dev_addr: u8,
@@ -1673,7 +2280,13 @@ impl<'d, T: SealedHostInstance> UsbHostAllocator<'d> for Allocator<'d, T> {
             let slot = index - EP_COUNT;
             // One buffer per pipe: a parked transfer's data must survive another pipe
             // taking EPX in the meantime.
-            let len = (blocks_for(endpoint.max_packet_size) * EPX_BLOCK_SIZE) as u16;
+            let len = if endpoint.ep_type == EndpointType::Bulk {
+                // Ping-pong: the second buffer sits exactly one block after the first.
+                debug_assert!(endpoint.max_packet_size as usize <= EPX_BLOCK_SIZE);
+                (2 * EPX_BLOCK_SIZE) as u16
+            } else {
+                (blocks_for(endpoint.max_packet_size) * EPX_BLOCK_SIZE) as u16
+            };
             let addr = match alloc_epx_mem(state, len) {
                 Ok(addr) => addr,
                 Err(()) => {
@@ -1708,50 +2321,93 @@ impl<'d, T: SealedHostInstance> UsbHostController<'d> for Driver<'d, T> {
     }
 
     async fn wait_for_device_event(&mut self) -> DeviceEvent {
-        let is_connected = |status: u8| match status {
-            0b01 | 0b10 => true,
-            _ => false,
+        let is_connected = |status: u8| matches!(status, 0b01 | 0b10);
+
+        let mut debounce_elapsed = 0;
+        let mut last_bounce = embassy_time::Instant::now();
+        let ev = loop {
+            let was = self.connected;
+
+            // Reconnected before we polled: report the removal first, the speed register only holds the current state.
+            let speed = T::regs().sie_status().read().speed();
+            if was && is_connected(speed) && T::regs().intr().read().host_conn_dis() {
+                break DeviceEvent::Disconnected;
+            }
+
+            // Clear interrupt status
+            T::regs().sie_status().write_clear(|w| {
+                w.set_speed(0b11);
+            });
+
+            // Enable conn/dis irq
+            T::regs().inte().modify(|w| {
+                w.set_host_conn_dis(true);
+            });
+            let mut speed = 0;
+            let ev = poll_fn(|cx| {
+                BUS_WAKER.register(cx.waker());
+
+                let now = T::regs().sie_status().read().speed();
+                speed = now;
+                let connect_event: DeviceEvent = match now {
+                    0b01 => DeviceEvent::Connected(Speed::Low),
+                    0b10 => DeviceEvent::Connected(Speed::Full),
+                    _ => DeviceEvent::Disconnected,
+                };
+                match (was, is_connected(now)) {
+                    (true, false) => Poll::Ready(DeviceEvent::Disconnected),
+                    (true, true) if T::regs().intr().read().host_conn_dis() => Poll::Ready(DeviceEvent::Disconnected),
+                    (false, true) => Poll::Ready(connect_event),
+                    _ => Poll::Pending,
+                }
+            })
+            .await;
+
+            if let DeviceEvent::Connected(_) = ev {
+                // Clear both speed bits, which clears host_conn_dis latch such that next poll
+                // will not incorrectly report a disconnect in (was=true, is_connected=true) above.
+                T::regs().sie_status().write_clear(|w| w.set_speed(0b11));
+
+                if last_bounce.elapsed().as_millis() >= DEVICE_DEBOUNCE_STABLE {
+                    debounce_elapsed = 0;
+                }
+
+                // A glitch latched in HOST_CONN_DIS restarts the wait, up to DEVICE_DEBOUNCE_TIMEOUT in total.
+                if debounce_elapsed < DEVICE_DEBOUNCE_TIMEOUT {
+                    debounce_elapsed += DEVICE_DEBOUNCE_STABLE;
+                    embassy_time::Timer::after_millis(DEVICE_DEBOUNCE_STABLE).await;
+
+                    if T::regs().sie_status().read().speed() != speed || T::regs().intr().read().host_conn_dis() {
+                        last_bounce = embassy_time::Instant::now();
+                        continue;
+                    }
+                }
+            }
+            break ev;
         };
 
-        let was = self.connected;
-
-        // Clear interrupt status
-        T::regs().sie_status().write_clear(|w| {
-            w.set_speed(0b11);
-        });
-
-        // Enable conn/dis irq
-        T::regs().inte().modify(|w| {
-            w.set_host_conn_dis(true);
-        });
-        let ev = poll_fn(|cx| {
-            BUS_WAKER.register(cx.waker());
-
-            let now = T::regs().sie_status().read().speed();
-            let speed_now: DeviceEvent = match now {
-                0b01 => DeviceEvent::Connected(Speed::Low),
-                0b10 => DeviceEvent::Connected(Speed::Full),
-                _ => DeviceEvent::Disconnected,
-            };
-            match (was, is_connected(now)) {
-                (true, false) => Poll::Ready(DeviceEvent::Disconnected),
-                (false, true) => Poll::Ready(speed_now),
-                _ => Poll::Pending,
-            }
-        })
-        .await;
-
         self.connected = matches!(ev, DeviceEvent::Connected(_));
+
+        if ev == DeviceEvent::Disconnected {
+            T::host_state().devices_removed(addresses(0..ADDRESS_COUNT as u8));
+        }
 
         // Per the `UsbHostController` contract, reset before reporting the attach so the
         // device leaves Powered for Default (USB 2.0 §9.1.2). Full-speed only, so no chirp.
         if matches!(ev, DeviceEvent::Connected(_)) {
             self.bus_reset().await;
+            // The reset itself latches the line change; don't report it as a disconnect.
+            T::regs().sie_status().write_clear(|w| w.set_speed(0b11));
         }
         ev
     }
 
     async fn bus_reset(&mut self) {
+        // Every device is back at the default address after the reset, so the pipes to the
+        // others are dead: fail their transfers, which would otherwise wait forever for an
+        // answer to a transaction the reset dropped.
+        T::host_state().devices_removed(addresses(1..ADDRESS_COUNT as u8));
+
         T::regs().sie_ctrl().modify(|w| {
             w.set_reset_bus(true);
         });
@@ -1768,6 +2424,7 @@ impl<'d, T: SealedHostInstance> UsbHostController<'d> for Driver<'d, T> {
 
 /// Service the RP235x stop-on-NAK interrupt, handing EPX to whoever is queued.
 /// Returns `true` when it consumed the interrupt; RP2040 has no such interrupt.
+#[allow(clippy::extra_unused_type_parameters)]
 fn on_nak_stop<T: SealedHostInstance>() -> bool {
     #[cfg(feature = "_rp235x")]
     {
@@ -1886,15 +2543,16 @@ impl<T: SealedHostInstance> interrupt::typelevel::Handler<T::Interrupt> for Inte
                 // can signal, so clear both bits in the pair.
                 if status & 0b11 != 0 {
                     regs.buff_status().write_clear(|w| w.0 = status & 0b11);
+                    note_epx_progress::<T>();
                     trace!("USB IRQ: EPx");
                     T::host_state().wake_current_epx();
                 }
 
-                for n in 1..EP_COUNT {
+                for (n, waker) in EP_IN_WAKERS.iter().enumerate().take(EP_COUNT).skip(1) {
                     if status & (0b11 << (n * 2)) != 0 {
                         regs.buff_status().write_clear(|w| w.0 = 0b11 << (n * 2));
                         trace!("USB IRQ: Interrupt EP {}", n);
-                        EP_IN_WAKERS[n].wake();
+                        waker.wake();
                     }
                 }
                 "^^^"

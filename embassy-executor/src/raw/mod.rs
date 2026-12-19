@@ -48,8 +48,7 @@ use portable_atomic::AtomicPtr;
 use self::run_queue::{RunQueue, RunQueueItem};
 use self::state::State;
 use self::util::{SyncUnsafeCell, UninitCell};
-pub use self::waker::task_from_waker;
-use self::waker::try_task_from_waker;
+pub use self::waker::{task_from_waker, try_task_from_waker};
 use super::SpawnToken;
 use crate::{ExecutorId, Metadata, MetadataRef, SpawnError, TaskId};
 
@@ -101,7 +100,7 @@ embassy_executor_timer_queue::timer_queue_item_provider_impl!(TimerQueueItemProv
 ///
 /// Transitions:
 /// - 1: Task is spawned - `AvailableTask::claim -> Executor::spawn`
-/// - 2: During poll - `RunQueue::dequeue_all -> State::run_dequeue`
+/// - 2: During poll - `SyncExecutor::poll -> State::run_dequeue`
 /// - 3: Task wakes itself, waker wakes task, or task exits - `Waker::wake -> wake_task -> State::run_enqueue`
 /// - 4: A run-queued task exits - `TaskStorage::poll -> Poll::Ready`
 /// - 5: Task is dequeued. The task's future is not polled, because exiting the task replaces its `poll_fn`.
@@ -278,13 +277,15 @@ impl<F: Future + 'static> TaskStorage<F> {
                 #[cfg(feature = "trace")]
                 let exec_ptr: *const SyncExecutor = this.raw.executor.load(Ordering::Relaxed);
 
+                // We replace the poll_fn with a despawn function, so that the task is cleaned up
+                // when the executor polls it next.
+                // We do it before dropping the future, so it is never polled or dropped again if drop panics.
+                // If that happens we just leak the task for now.
+                this.raw.poll_fn.set(Some(poll_exited));
+
                 // As the future has finished and this function will not be called
                 // again, we can safely drop the future here.
                 this.future.drop_in_place();
-
-                // We replace the poll_fn with a despawn function, so that the task is cleaned up
-                // when the executor polls it next.
-                this.raw.poll_fn.set(Some(poll_exited));
 
                 // Make sure we despawn last, so that other threads can only spawn the task
                 // after we're done with it.
@@ -323,9 +324,9 @@ impl<F: Future + 'static> AvailableTask<F> {
         task.raw.state.spawn().then(|| Self { task })
     }
 
-    fn initialize_impl<S>(self, future: impl FnOnce() -> F) -> SpawnToken<S> {
+    fn initialize_impl<S>(self, name: Option<&'static str>, future: impl FnOnce() -> F) -> SpawnToken<S> {
         unsafe {
-            self.task.raw.metadata.reset();
+            self.task.raw.metadata.init(name);
             self.task.raw.poll_fn.set(Some(TaskStorage::<F>::poll));
             self.task.future.write_in_place(future);
 
@@ -337,7 +338,7 @@ impl<F: Future + 'static> AvailableTask<F> {
 
     /// Initialize the [`TaskStorage`] to run the given future.
     pub fn initialize(self, future: impl FnOnce() -> F) -> SpawnToken<F> {
-        self.initialize_impl::<F>(future)
+        self.initialize_impl::<F>(None, future)
     }
 
     /// Initialize the [`TaskStorage`] to run the given future.
@@ -373,7 +374,7 @@ impl<F: Future + 'static> AvailableTask<F> {
         //
         // This ONLY holds for `async fn` futures. The other `spawn` methods can be called directly
         // by the user, with arbitrary hand-implemented futures. This is why these return `SpawnToken<F>`.
-        self.initialize_impl::<FutFn>(future)
+        self.initialize_impl::<FutFn>(None, future)
     }
 }
 
@@ -392,9 +393,13 @@ impl<F: Future + 'static, const N: usize> TaskPool<F, N> {
         }
     }
 
-    fn spawn_impl<T>(&'static self, future: impl FnOnce() -> F) -> Result<SpawnToken<T>, SpawnError> {
+    fn spawn_impl<T>(
+        &'static self,
+        name: Option<&'static str>,
+        future: impl FnOnce() -> F,
+    ) -> Result<SpawnToken<T>, SpawnError> {
         match self.pool.iter().find_map(AvailableTask::claim) {
-            Some(task) => Ok(task.initialize_impl::<T>(future)),
+            Some(task) => Ok(task.initialize_impl::<T>(name, future)),
             None => Err(SpawnError::Busy),
         }
     }
@@ -406,11 +411,24 @@ impl<F: Future + 'static, const N: usize> TaskPool<F, N> {
     /// This will loop over the pool and spawn the task in the first storage that
     /// is currently free. If none is free, [`SpawnError::Busy`] is returned.
     pub fn spawn(&'static self, future: impl FnOnce() -> F) -> Result<SpawnToken<impl Sized>, SpawnError> {
-        self.spawn_impl::<F>(future)
+        self.spawn_impl::<F>(None, future)
+    }
+
+    /// Like spawn(), but with `name` as the task's default name (see `MetadataRef::name`).
+    ///
+    /// Not covered by semver guarantees. DO NOT call this directly. Intended to be used
+    /// by the Embassy macros ONLY.
+    #[doc(hidden)]
+    pub fn _spawn(
+        &'static self,
+        name: Option<&'static str>,
+        future: impl FnOnce() -> F,
+    ) -> Result<SpawnToken<impl Sized>, SpawnError> {
+        self.spawn_impl::<F>(name, future)
     }
 
     /// Like spawn(), but allows the task to be send-spawned if the args are Send even if
-    /// the future is !Send.
+    /// the future is !Send, and with `name` as the task's default name (see `MetadataRef::name`).
     ///
     /// Not covered by semver guarantees. DO NOT call this directly. Intended to be used
     /// by the Embassy macros ONLY.
@@ -418,12 +436,16 @@ impl<F: Future + 'static, const N: usize> TaskPool<F, N> {
     /// SAFETY: `future` must be a closure of the form `move || my_async_fn(args)`, where `my_async_fn`
     /// is an `async fn`, NOT a hand-written `Future`.
     #[doc(hidden)]
-    pub unsafe fn _spawn_async_fn<FutFn>(&'static self, future: FutFn) -> Result<SpawnToken<impl Sized>, SpawnError>
+    pub unsafe fn _spawn_async_fn<FutFn>(
+        &'static self,
+        name: Option<&'static str>,
+        future: FutFn,
+    ) -> Result<SpawnToken<impl Sized>, SpawnError>
     where
         FutFn: FnOnce() -> F,
     {
         // See the comment in AvailableTask::__initialize_async_fn for explanation.
-        self.spawn_impl::<FutFn>(future)
+        self.spawn_impl::<FutFn>(name, future)
     }
 }
 
@@ -494,8 +516,14 @@ impl SyncExecutor {
             #[cfg(feature = "trace")]
             trace::TraceImpl::task_exec_begin(self.id(), p);
 
+            // Read `poll_fn` before clearing RUN_QUEUED. If the task has exited, clearing
+            // RUN_QUEUED makes it free, and another context can spawn it again and write
+            // `poll_fn` immediately.
+            let poll_fn = task.poll_fn.get().unwrap_unchecked();
+            run_queue::run_dequeue(&p);
+
             // Run the task
-            task.poll_fn.get().unwrap_unchecked()(p);
+            poll_fn(p);
 
             #[cfg(feature = "trace")]
             trace::TraceImpl::task_exec_end(self.id(), p);

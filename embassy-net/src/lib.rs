@@ -38,12 +38,15 @@ use core::task::{Context, Poll};
 
 use embassy_sync::waitqueue::WakerRegistration;
 use embassy_time::{Instant, Timer};
+#[cfg(feature = "alloc")]
+pub use xarxa::AllocPool;
 use xarxa::driver::{Driver, LinkState};
 #[cfg(feature = "hostname")]
 use xarxa::error::HostnameTooLong;
 use xarxa::iface::IfaceHandle;
-pub use xarxa::{config, error, wire};
+pub use xarxa::{Align, Buf, Pool, StaticPool, ValidAlign, config, error, wire};
 pub use xarxa_driver as driver;
+pub use xarxa_driver::PacketMeta;
 
 use crate::iface::{AddIfaceError, Iface};
 #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
@@ -75,7 +78,7 @@ pub enum TryError<T> {
 ///
 /// Socket storage is not here either: the stack has a fixed number of socket
 /// slots per type, set by the `*-socket-count-N` features of `xarxa`, and the
-/// packet buffers come from a global pool sized by `packet-buf-count-N`.
+/// packet buffers come from the [`Pool`] passed to [`Stack::new`].
 pub struct StackStorage<'d> {
     inner: MaybeUninit<RefCell<Inner<'d>>>,
 }
@@ -142,15 +145,23 @@ pub struct Stack<'d> {
 impl<'d> Stack<'d> {
     /// Create a network stack.
     ///
+    /// Every packet buffer of the stack and its drivers comes from `pool`, usually
+    /// a [`StaticPool`] in a `ConstStaticCell`. The pool belongs to this stack
+    /// alone, so no other stack can allocate from it.
+    ///
     /// `random_seed` seeds the stack's PRNG, which picks TCP initial sequence
     /// numbers and ephemeral ports. This should be random, or at least different
     /// at every boot.
     ///
     /// The stack starts out with no interfaces: add them with
     /// [`add_iface_borrowed`](Self::add_iface_borrowed).
-    pub fn new(storage: &'d mut StackStorage<'d>, random_seed: u64) -> (Self, Runner<'d>) {
+    pub fn new(
+        storage: &'d mut StackStorage<'d>,
+        pool: &'static mut impl Pool,
+        random_seed: u64,
+    ) -> (Self, Runner<'d>) {
         #[allow(unused_mut)]
-        let mut stack = xarxa::Stack::new(random_seed);
+        let mut stack = xarxa::Stack::new(pool, random_seed);
 
         #[cfg(feature = "dns")]
         // The stack is brand new, so its UDP socket table can only be full if it
@@ -188,7 +199,7 @@ impl<'d> Stack<'d> {
     }
 
     /// Take the timestamp of an already-transmitted packet, sent with
-    /// [`PacketMeta::request_timestamp`](crate::driver::PacketMeta::request_timestamp) set.
+    /// [`PacketMeta::request_timestamp`] set.
     ///
     /// The timestamps of every interface land in one queue, which the [`Runner`] fills
     /// from the drivers. This only reads it, so run the runner concurrently.
@@ -385,20 +396,20 @@ impl<'d> Stack<'d> {
     pub async fn dns_query(
         &self,
         name: &str,
-        qtype: dns::DnsQueryType,
+        qtype: crate::wire::DnsType,
     ) -> Result<heapless::Vec<crate::wire::IpAddr, { xarxa::config::DNS_MAX_RESULT_COUNT }>, dns::Error> {
         use crate::wire::IpAddr;
 
         // For A and AAAA queries we try detect whether `name` is just an IP address
         match qtype {
             #[cfg(feature = "ipv4")]
-            dns::DnsQueryType::A => {
+            crate::wire::DnsType::A => {
                 if let Ok(ip) = name.parse().map(IpAddr::V4) {
                     return Ok([ip].into_iter().collect());
                 }
             }
             #[cfg(feature = "ipv6")]
-            dns::DnsQueryType::Aaaa => {
+            crate::wire::DnsType::Aaaa => {
                 if let Ok(ip) = name.parse().map(IpAddr::V6) {
                     return Ok([ip].into_iter().collect());
                 }
@@ -423,30 +434,9 @@ impl<'d> Stack<'d> {
         })
         .await?;
 
-        #[must_use = "to delay the drop handler invocation to the end of the scope"]
-        struct OnDrop<F: FnOnce()> {
-            f: core::mem::MaybeUninit<F>,
-        }
+        use core::mem::DropGuard;
 
-        impl<F: FnOnce()> OnDrop<F> {
-            fn new(f: F) -> Self {
-                Self {
-                    f: core::mem::MaybeUninit::new(f),
-                }
-            }
-
-            fn defuse(self) {
-                core::mem::forget(self)
-            }
-        }
-
-        impl<F: FnOnce()> Drop for OnDrop<F> {
-            fn drop(&mut self) {
-                unsafe { self.f.as_ptr().read()() }
-            }
-        }
-
-        let drop = OnDrop::new(|| {
+        let drop = DropGuard::new((), |()| {
             self.with(|i| {
                 i.dns.cancel_query(query);
                 i.dns_waker.wake();
@@ -477,7 +467,7 @@ impl<'d> Stack<'d> {
         })
         .await;
 
-        drop.defuse();
+        DropGuard::dismiss(drop);
 
         res
     }

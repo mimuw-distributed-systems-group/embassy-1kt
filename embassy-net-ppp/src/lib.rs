@@ -6,11 +6,11 @@
 mod fmt;
 
 use core::convert::Infallible;
-use core::mem::MaybeUninit;
+use core::mem::DropGuard;
 
 use embassy_futures::select::{Either, select};
 use embassy_net_driver_channel as ch;
-use embassy_net_driver_channel::driver::{LinkState, PacketBuf};
+use embassy_net_driver_channel::driver::{DriverBuf, LinkState};
 use embedded_io_async::{BufRead, Write};
 use ppproto::pppos::{BufferFullError, PPPoS, PPPoSAction};
 pub use ppproto::{Config, Ipv4Status};
@@ -77,17 +77,21 @@ impl<'d> Runner<'d> {
 
         let (state_chan, mut rx_chan, mut tx_chan) = self.ch.borrow_split();
         state_chan.set_link_state(LinkState::Down);
-        let _ondrop = OnDrop::new(|| state_chan.set_link_state(LinkState::Down));
+        let _ondrop = DropGuard::new((), |()| state_chan.set_link_state(LinkState::Down));
 
         let mut rx_buf = [0; 2048];
         let mut tx_buf = [0; 2048];
 
         let mut needs_poll = true;
         let mut was_up = false;
+        // Empty buffer from the stack, to copy the next received packet into.
+        let mut pkt_buf: Option<DriverBuf> = None;
 
         loop {
             let rx_fut = async {
-                rx_chan.rx_ready().await;
+                if pkt_buf.is_none() {
+                    pkt_buf = Some(rx_chan.rx_buf().await);
+                }
                 let rx_data = match needs_poll {
                     true => &[][..],
                     false => match rw.fill_buf().await {
@@ -111,16 +115,15 @@ impl<'d> Runner<'d> {
                         PPPoSAction::None => {}
                         PPPoSAction::Received(rg) => {
                             let pkt = &rx_buf[rg];
-                            match PacketBuf::try_new() {
-                                Some(mut buf) if pkt.len() <= MTU => {
-                                    buf.set_len(pkt.len());
-                                    buf.copy_from_slice(pkt);
-                                    rx_chan.rx(buf).await;
-                                }
-                                Some(_) => {
-                                    warn!("received packet len {} exceeds MTU {}, dropping", pkt.len(), MTU)
-                                }
-                                None => warn!("packet pool empty, dropping received packet"),
+                            // `rx_fut` got a buffer before returning.
+                            let mut buf = pkt_buf.take().unwrap();
+                            if pkt.len() <= MTU.min(buf.capacity()) {
+                                buf.set_len(pkt.len());
+                                buf.copy_from_slice(pkt);
+                                rx_chan.rx(buf).await;
+                            } else {
+                                warn!("received packet len {} exceeds MTU {}, dropping", pkt.len(), MTU);
+                                pkt_buf = Some(buf);
                             }
                         }
                         PPPoSAction::Transmit(n) => rw.write_all(&tx_buf[..n]).await.map_err(RunError::Write)?,
@@ -161,20 +164,4 @@ impl<'d> Runner<'d> {
 pub fn new<'a, const N_RX: usize, const N_TX: usize>(state: &'a mut State<N_RX, N_TX>) -> (Device<'a>, Runner<'a>) {
     let (runner, device) = ch::new(&mut state.ch_state, ch::driver::HardwareAddress::Ip, MTU);
     (device, Runner { ch: runner })
-}
-
-struct OnDrop<F: FnOnce()> {
-    f: MaybeUninit<F>,
-}
-
-impl<F: FnOnce()> OnDrop<F> {
-    fn new(f: F) -> Self {
-        Self { f: MaybeUninit::new(f) }
-    }
-}
-
-impl<F: FnOnce()> Drop for OnDrop<F> {
-    fn drop(&mut self) {
-        unsafe { self.f.as_ptr().read()() }
-    }
 }

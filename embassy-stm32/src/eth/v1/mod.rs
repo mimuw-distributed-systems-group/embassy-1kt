@@ -25,11 +25,9 @@ use crate::interrupt::InterruptExt;
 use crate::pac::AFIO;
 #[cfg(any(eth_v1b, eth_v1c))]
 use crate::pac::SYSCFG;
-#[cfg(any(eth_v1b, eth_v1c))]
-use crate::pac::eth::vals::Ipco;
-use crate::pac::eth::vals::{Apcs, Dm, DmaomrSr, Fes, Ftf, Ifg, Pbl, Rpd, Rsf, St, Tsf};
+use crate::pac::eth::vals::{Dm, Fes, Ifg, Pbl, Rps, Rsf, Tps, Tsf};
 use crate::pac::{ETH, RCC};
-use crate::rcc::MaybeWakeGuard;
+use crate::rcc::{MaybeWakeGuard, PowerMode};
 
 /// Interrupt handler.
 pub struct InterruptHandler<T: Instance> {
@@ -80,34 +78,34 @@ enum Pins<'d> {
 #[cfg(eth_v1a)]
 macro_rules! config_in_pins {
     ($($pin:ident),*) => {
-        critical_section::with(|_| {
-            $(
+        let ($($pin,)*) = critical_section::with(|_| {
+            ($(
                 // TODO properly create a set_as_input function
-                set_as_af!($pin, AfType::input(Pull::None));
-            )*
-        })
+                set_as_af!($pin, AfType::input(Pull::None)),
+            )*)
+        });
     }
 }
 
 #[cfg(eth_v1a)]
 macro_rules! config_af_pins {
     ($($pin:ident),*) => {
-        critical_section::with(|_| {
-            $(
-                set_as_af!($pin, AfType::output(OutputType::PushPull, Speed::VeryHigh));
-            )*
-        })
+        let ($($pin,)*) = critical_section::with(|_| {
+            ($(
+                set_as_af!($pin, AfType::output(OutputType::PushPull, Speed::VeryHigh)),
+            )*)
+        });
     };
 }
 
 #[cfg(any(eth_v1b, eth_v1c))]
 macro_rules! config_pins {
     ($($pin:ident),*) => {
-        critical_section::with(|_| {
-            $(
-                set_as_af!($pin, AfType::output(OutputType::PushPull, Speed::VeryHigh));
-            )*
-        })
+        let ($($pin,)*) = critical_section::with(|_| {
+            ($(
+                set_as_af!($pin, AfType::output(OutputType::PushPull, Speed::VeryHigh)),
+            )*)
+        });
     };
 }
 
@@ -119,6 +117,9 @@ impl<'d, T: Instance, SMA: sma::Instance> Ethernet<'d, T, GenericPhy<Sma<'d, SMA
     ///
     /// See [`Ethernet::new_with_phy`] for creating an RMII ethernet
     /// river with a non-standard PHY.
+    ///
+    /// Returns [`crate::eth::Error`] if DMA reset or PHY initialization times out,
+    /// or if no PHY is found. DMA remains inactive on error.
     ///
     /// safety: the returned instance is not leak-safe
     pub fn new<const TX: usize, const RX: usize, #[cfg(afio)] A>(
@@ -136,7 +137,7 @@ impl<'d, T: Instance, SMA: sma::Instance> Ethernet<'d, T, GenericPhy<Sma<'d, SMA
         mdio: Peri<'d, if_afio!(impl MDIOPin<SMA, A>)>,
         mdc: Peri<'d, if_afio!(impl MDCPin<SMA, A>)>,
         irq: impl interrupt::typelevel::Binding<T::Interrupt, InterruptHandler<T>> + 'd,
-    ) -> Self {
+    ) -> Result<Self, crate::eth::Error> {
         let sma = Sma::new(sma, mdio, mdc);
         let phy = GenericPhy::new_auto(sma);
 
@@ -152,6 +153,9 @@ impl<'d, T: Instance, SMA: sma::Instance> Ethernet<'d, T, GenericPhy<Sma<'d, SMA
     ///
     /// See [`Ethernet::new_mii_with_phy`] for creating an RMII ethernet
     /// river with a non-standard PHY.
+    /// Returns [`crate::eth::Error`] if DMA reset or PHY initialization times out,
+    /// or if no PHY is found. DMA remains inactive on error.
+    ///
     pub fn new_mii<const TX: usize, const RX: usize, #[cfg(afio)] A>(
         queue: &'d mut PacketQueue<TX, RX>,
         peri: Peri<'d, T>,
@@ -172,7 +176,7 @@ impl<'d, T: Instance, SMA: sma::Instance> Ethernet<'d, T, GenericPhy<Sma<'d, SMA
         mdio: Peri<'d, if_afio!(impl MDIOPin<SMA, A>)>,
         mdc: Peri<'d, if_afio!(impl MDCPin<SMA, A>)>,
         irq: impl interrupt::typelevel::Binding<T::Interrupt, InterruptHandler<T>> + 'd,
-    ) -> Self {
+    ) -> Result<Self, crate::eth::Error> {
         let sma = Sma::new(sma, mdio, mdc);
         let phy = GenericPhy::new_auto(sma);
 
@@ -184,6 +188,9 @@ impl<'d, T: Instance, SMA: sma::Instance> Ethernet<'d, T, GenericPhy<Sma<'d, SMA
 }
 
 impl<'d, T: Instance, P: Phy> Ethernet<'d, T, P> {
+    /// Returns [`crate::eth::Error`] if DMA reset or PHY initialization fails.
+    /// DMA remains inactive on error.
+    ///
     /// safety: the returned instance is not leak-safe
     pub fn new_with_phy<const TX: usize, const RX: usize, #[cfg(afio)] A>(
         queue: &'d mut PacketQueue<TX, RX>,
@@ -198,25 +205,18 @@ impl<'d, T: Instance, P: Phy> Ethernet<'d, T, P> {
         irq: impl interrupt::typelevel::Binding<T::Interrupt, InterruptHandler<T>> + 'd,
         mac_addr: [u8; 6],
         phy: P,
-    ) -> Self {
+    ) -> Result<Self, crate::eth::Error> {
         #[cfg(eth_v1a)]
-        {
-            config_in_pins!(ref_clk, rx_d0, rx_d1);
-            config_af_pins!(tx_d0, tx_d1, tx_en);
-        }
+        config_in_pins!(ref_clk, rx_d0, rx_d1);
+        #[cfg(eth_v1a)]
+        config_af_pins!(tx_d0, tx_d1, tx_en);
+        #[cfg(eth_v1a)]
+        let crs = Flex::new(crs);
 
         #[cfg(any(eth_v1b, eth_v1c))]
         config_pins!(ref_clk, crs, rx_d0, rx_d1, tx_d0, tx_d1, tx_en);
 
-        let pins = Pins::Rmii([
-            Flex::new(ref_clk),
-            Flex::new(crs),
-            Flex::new(rx_d0),
-            Flex::new(rx_d1),
-            Flex::new(tx_d0),
-            Flex::new(tx_d1),
-            Flex::new(tx_en),
-        ]);
+        let pins = Pins::Rmii([ref_clk, crs, rx_d0, rx_d1, tx_d0, tx_d1, tx_en]);
 
         Self::new_inner(queue, peri, irq, pins, phy, mac_addr, true)
     }
@@ -229,7 +229,7 @@ impl<'d, T: Instance, P: Phy> Ethernet<'d, T, P> {
         phy: P,
         mac_addr: [u8; 6],
         rmii_mii_sel: bool,
-    ) -> Self {
+    ) -> Result<Self, crate::eth::Error> {
         // Enable the necessary Clocks
         #[cfg(eth_v1a)]
         critical_section::with(|_| {
@@ -265,8 +265,11 @@ impl<'d, T: Instance, P: Phy> Ethernet<'d, T, P> {
         let mac = T::regs().ethernet_mac();
 
         // Reset and wait
+        // Do not attach descriptors if the hardware never completes reset.
         dma.dmabmr().modify(|w| w.set_sr(true));
-        while dma.dmabmr().read().sr() {}
+        if !crate::eth::wait_for(|| !dma.dmabmr().read().sr(), crate::eth::MAC_RESET_TIMEOUT_US) {
+            return Err(crate::eth::Error::DmaResetTimeout);
+        }
 
         #[cfg(any(eth_v1b, eth_v1c))]
         // === Enable Enhanced Descriptor Format FIRST (before any descriptor setup) ===
@@ -279,18 +282,18 @@ impl<'d, T: Instance, P: Phy> Ethernet<'d, T, P> {
             // Strip padding and FCS from received frames.
             #[cfg(any(eth_v1b, eth_v1c))]
             {
-                w.set_apcs(Apcs::Strip);
+                w.set_apcs(true);
                 w.set_cstf(true);
             }
             // This MAC has no CSTF. Rather than have the FCS stripped off some frames and
             // not others, leave stripping off entirely and take the FCS off the length in
             // software, in `RDesRing::pop_packet`.
             #[cfg(eth_v1a)]
-            w.set_apcs(Apcs::Disabled);
+            w.set_apcs(false);
             w.set_fes(Fes::Fes100); // fast ethernet speed
             w.set_dm(Dm::FullDuplex); // full duplex
             #[cfg(any(eth_v1b, eth_v1c))]
-            w.set_ipco(Ipco::Offload); // === Enable IPv4/TCP/UDP checksum offload ===
+            w.set_ipco(true); // === Enable IPv4/TCP/UDP checksum offload ===
             // TODO: Carrier sense ? ECRSFD
         });
 
@@ -326,13 +329,17 @@ impl<'d, T: Instance, P: Phy> Ethernet<'d, T, P> {
         });
 
         // TODO MTU size setting not found for v1 ethernet, check if correct
+        // PHY initialization uses MDIO but must finish before DMA owns queue descriptors.
+        let mut phy = phy;
+        phy.phy_reset()?;
+        phy.phy_init()?;
 
-        let mut this = Self {
+        let this = Self {
             _peri: peri,
             _pins: pins,
-            phy: phy,
+            phy,
             mac_addr,
-            wake_guard: T::RCC_INFO.wake_guard().into(),
+            wake_guard: MaybeWakeGuard::new(PowerMode::Sleep),
             link_state: LinkState::Down,
             tx: TDesRing::new(
                 &mut queue.tx_desc,
@@ -355,12 +362,12 @@ impl<'d, T: Instance, P: Phy> Ethernet<'d, T, P> {
             w.set_te(true);
         });
         dma.dmaomr().modify(|w| {
-            w.set_ftf(Ftf::Flush); // flush transmit fifo (queue)
-            w.set_st(St::Started); // start transmitting channel
-            w.set_sr(DmaomrSr::Started); // start receiving channel
+            w.set_ftf(true); // flush transmit fifo (queue)
+            w.set_st(true); // start transmitting channel
+            w.set_sr(true); // start receiving channel
         });
 
-        ETH.ethernet_dma().dmarpdr().write(|w| w.set_rpd(Rpd::Poll));
+        ETH.ethernet_dma().dmarpdr().write(|w| w.set_rpd(0));
 
         // Enable interrupts
         dma.dmaier().modify(|w| {
@@ -369,16 +376,16 @@ impl<'d, T: Instance, P: Phy> Ethernet<'d, T, P> {
             w.set_tie(true);
         });
 
-        this.phy.phy_reset();
-        this.phy.phy_init();
-
         interrupt::ETH.unpend();
         unsafe { interrupt::ETH.enable() };
 
-        this
+        Ok(this)
     }
 
     /// Create a new MII ethernet driver using 12 pins.
+    ///
+    /// Returns [`crate::eth::Error`] if DMA reset or PHY initialization fails.
+    /// DMA remains inactive on error.
     pub fn new_mii_with_phy<const TX: usize, const RX: usize, #[cfg(afio)] A>(
         queue: &'d mut PacketQueue<TX, RX>,
         peri: Peri<'d, T>,
@@ -397,12 +404,11 @@ impl<'d, T: Instance, P: Phy> Ethernet<'d, T, P> {
         irq: impl interrupt::typelevel::Binding<T::Interrupt, InterruptHandler<T>> + 'd,
         mac_addr: [u8; 6],
         phy: P,
-    ) -> Self {
+    ) -> Result<Self, crate::eth::Error> {
         #[cfg(eth_v1a)]
-        {
-            config_in_pins!(rx_clk, tx_clk, rx_d0, rx_d1, rx_d2, rx_d3, rxdv);
-            config_af_pins!(tx_d0, tx_d1, tx_d2, tx_d3, tx_en);
-        }
+        config_in_pins!(rx_clk, tx_clk, rx_d0, rx_d1, rx_d2, rx_d3, rxdv);
+        #[cfg(eth_v1a)]
+        config_af_pins!(tx_d0, tx_d1, tx_d2, tx_d3, tx_en);
 
         #[cfg(any(eth_v1b, eth_v1c))]
         config_pins!(
@@ -410,18 +416,7 @@ impl<'d, T: Instance, P: Phy> Ethernet<'d, T, P> {
         );
 
         let pins = Pins::Mii([
-            Flex::new(rx_clk),
-            Flex::new(tx_clk),
-            Flex::new(rxdv),
-            Flex::new(rx_d0),
-            Flex::new(rx_d1),
-            Flex::new(rx_d2),
-            Flex::new(rx_d3),
-            Flex::new(tx_d0),
-            Flex::new(tx_d1),
-            Flex::new(tx_d2),
-            Flex::new(tx_d3),
-            Flex::new(tx_en),
+            rx_clk, tx_clk, rxdv, rx_d0, rx_d1, rx_d2, rx_d3, tx_d0, tx_d1, tx_d2, tx_d3, tx_en,
         ]);
 
         Self::new_inner(queue, peri, irq, pins, phy, mac_addr, false)
@@ -445,8 +440,16 @@ impl<'d, T: Instance, P: Phy> Drop for Ethernet<'d, T, P> {
         let dma = T::regs().ethernet_dma();
         let mac = T::regs().ethernet_mac();
 
-        // Disable the TX DMA and wait for any previous transmissions to be completed
-        dma.dmaomr().modify(|w| w.set_st(St::Stopped));
+        // Disable the TX DMA and wait for any previous transmissions to be completed.
+        // The DMA stops only after the frame in progress has been sent.
+        dma.dmaomr().modify(|w| w.set_st(false));
+        if !crate::eth::wait_for(
+            || dma.dmasr().read().tps() == Tps::Stopped,
+            crate::eth::DMA_STOP_TIMEOUT_US,
+        ) {
+            // Returning would release descriptors that the stalled DMA might still access.
+            panic!("Ethernet TX DMA failed to stop");
+        }
 
         // Disable MAC transmitter and receiver
         mac.maccr().modify(|w| {
@@ -454,6 +457,15 @@ impl<'d, T: Instance, P: Phy> Drop for Ethernet<'d, T, P> {
             w.set_te(false);
         });
 
-        dma.dmaomr().modify(|w| w.set_sr(DmaomrSr::Stopped));
+        // Stop the RX DMA. Frames still queued are discarded, and waiting for them to drain
+        // would never finish when the RX ring is full and the DMA is suspended.
+        dma.dmaomr().modify(|w| w.set_sr(false));
+        if !crate::eth::wait_for(
+            || dma.dmasr().read().rps() == Rps::Stopped,
+            crate::eth::DMA_STOP_TIMEOUT_US,
+        ) {
+            // Returning would release descriptors that the stalled DMA might still access.
+            panic!("Ethernet RX DMA failed to stop");
+        }
     }
 }

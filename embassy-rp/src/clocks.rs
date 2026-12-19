@@ -63,6 +63,7 @@
 //! // Set other parameters as needed...
 //! ```
 
+#[allow(unused_imports)]
 use core::arch::asm;
 use core::marker::PhantomData;
 #[cfg(feature = "rp2040")]
@@ -71,7 +72,8 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 use pac::clocks::vals::*;
 
-use crate::gpio::{AnyPin, SealedPin};
+use crate::gpio::Flex;
+#[allow(unused_imports)]
 use crate::pac::common::{RW, Reg};
 use crate::{Peri, pac, reset};
 
@@ -475,6 +477,7 @@ impl ClockConfig {
     /// To date the only officially documented core voltages (see Datasheet section 2.15.3.1. Instances) are:
     /// - Up to 133MHz: V1_10 (default)
     /// - Above 133MHz: V1_15, but in the context of the datasheet covering reaching up to 200Mhz
+    ///
     /// That way all other frequencies below 133MHz or above 200MHz are not explicitly documented and not covered here.
     /// In case You want to go below 133MHz or above 200MHz and want a different voltage, You will have to set that manually and with caution.
     ///
@@ -519,6 +522,7 @@ impl ClockConfig {
             };
         }
         #[cfg(feature = "_rp235x")]
+        #[allow(clippy::match_single_binding)]
         {
             config.core_voltage = match hz {
                 // There is no official support for running the chip on other core voltages and/or other clock speeds than the defaults.
@@ -562,6 +566,7 @@ impl ClockConfig {
     /// );
     /// ```
     #[cfg(feature = "rp2040")]
+    #[allow(clippy::field_reassign_with_default)]
     pub fn manual_pll(xosc_hz: u32, pll_config: PllConfig, core_voltage: CoreVoltage) -> Self {
         // Validate PLL parameters
         assert!(pll_config.is_valid(xosc_hz), "Invalid PLL parameters");
@@ -709,7 +714,7 @@ impl PllConfig {
         let ref_freq = input_hz / self.refdiv as u32;
 
         // Check reference frequency range
-        if ref_freq < 5_000_000 || ref_freq > 800_000_000 {
+        if !(5_000_000..=800_000_000).contains(&ref_freq) {
             return false;
         }
 
@@ -925,7 +930,7 @@ fn find_pll_params(input_hz: u32, target_hz: u32) -> Option<PllConfig> {
                 let out_freq = vco_freq / (post_div1 * post_div2);
 
                 // Check if we get the exact target frequency without remainder
-                if out_freq == target_hz as u64 && (vco_freq % (post_div1 * post_div2) == 0) {
+                if out_freq == target_hz as u64 && vco_freq.is_multiple_of(post_div1 * post_div2) {
                     return Some(PllConfig {
                         refdiv: PLL_SYS_REFDIV,
                         fbdiv: fbdiv as u16,
@@ -951,11 +956,7 @@ fn find_pll_params(input_hz: u32, target_hz: u32) -> Option<PllConfig> {
         for post_div1 in (1..=7).rev() {
             for post_div2 in (1..=post_div1).rev() {
                 let out_freq = (vco_freq / (post_div1 * post_div2) as u64) as u32;
-                let diff = if out_freq > target_hz {
-                    out_freq - target_hz
-                } else {
-                    target_hz - out_freq
-                };
+                let diff = out_freq.abs_diff(target_hz);
 
                 // If this is closer to the target, save it
                 if diff < min_diff {
@@ -1069,7 +1070,7 @@ pub(crate) unsafe fn init(config: ClockConfig) {
             }
 
             // Wait for the voltage to stabilize. Use the provided delay or default based on voltage
-            let settling_time_us = config.voltage_stabilization_delay_us.unwrap_or_else(|| {
+            let settling_time_us = config.voltage_stabilization_delay_us.unwrap_or({
                 match voltage {
                     CoreVoltage::V1_15 => 1000,                                           // 1ms for 1.15V
                     CoreVoltage::V1_20 | CoreVoltage::V1_25 | CoreVoltage::V1_30 => 2000, // 2ms for higher voltages
@@ -1132,7 +1133,7 @@ pub(crate) unsafe fn init(config: ClockConfig) {
         use ClkRefCtrlAuxsrc as Aux;
         use ClkRefCtrlSrc as Src;
         let div = config.ref_clk.div as u32;
-        assert!(div >= 1 && div <= 4);
+        assert!((1..=4).contains(&div));
         match config.ref_clk.src {
             RefClkSrc::Xosc => (Src::XoscClksrc, Aux::ClksrcPllUsb, xosc_freq / div),
             RefClkSrc::Rosc => (Src::RoscClksrcPh, Aux::ClksrcPllUsb, rosc_freq / div),
@@ -1509,7 +1510,7 @@ fn configure_pll(p: pac::pll::Pll, input_freq: u32, config: PllConfig) -> Result
     assert!(config.refdiv >= 1 && config.refdiv <= 63);
 
     // Reference frequency (REF_FREQ) must be between 5MHz and 800MHz
-    assert!(ref_freq >= 5_000_000 && ref_freq <= 800_000_000);
+    assert!((5_000_000..=800_000_000).contains(&ref_freq));
 
     // Calculate VCO frequency
     let vco_freq = ref_freq.saturating_mul(config.fbdiv as u32);
@@ -1601,41 +1602,31 @@ impl_gpinpin!(PIN_14, 1);
 impl_gpinpin!(PIN_20, 0);
 impl_gpinpin!(PIN_22, 1);
 
+/// GPCK function select. RP2350 moved GPIN/GPOUT from F8 to F9.
+#[cfg(feature = "rp2040")]
+const GPCLK_FUNCSEL: u8 = 0x08;
+/// GPCK function select. RP2350 moved GPIN/GPOUT from F8 to F9.
+#[cfg(feature = "_rp235x")]
+const GPCLK_FUNCSEL: u8 = 0x09;
+
 /// General purpose clock input driver.
 pub struct Gpin<'d, T: GpinPin> {
-    gpin: Peri<'d, AnyPin>,
+    _gpin: Flex<'d>,
     _phantom: PhantomData<T>,
 }
 
 impl<'d, T: GpinPin> Gpin<'d, T> {
     /// Create new gpin driver.
     pub fn new(gpin: Peri<'d, T>) -> Self {
-        #[cfg(feature = "rp2040")]
-        gpin.gpio().ctrl().write(|w| w.set_funcsel(0x08));
-
-        // On RP2350 GPIN changed from F8 toF9
+        let mut gpin = Flex::new_unconfigured(gpin);
+        gpin.set_function(GPCLK_FUNCSEL);
         #[cfg(feature = "_rp235x")]
-        gpin.gpio().ctrl().write(|w| w.set_funcsel(0x09));
-
-        #[cfg(feature = "_rp235x")]
-        gpin.pad_ctrl().write(|w| {
-            w.set_iso(false);
-        });
+        gpin.write_pad(|_| {});
 
         Gpin {
-            gpin: gpin.into(),
+            _gpin: gpin,
             _phantom: PhantomData,
         }
-    }
-}
-
-impl<'d, T: GpinPin> Drop for Gpin<'d, T> {
-    fn drop(&mut self) {
-        self.gpin.pad_ctrl().write(|_| {});
-        self.gpin
-            .gpio()
-            .ctrl()
-            .write(|w| w.set_funcsel(pac::io::vals::Gpio0CtrlFuncsel::Null as _));
     }
 }
 
@@ -1698,32 +1689,36 @@ pub enum GpoutSrc {
 
 /// General purpose clock output driver.
 pub struct Gpout<'d, T: GpoutPin> {
-    gpout: Peri<'d, T>,
+    _pin: Flex<'d>,
+    number: u8,
+    _phantom: PhantomData<T>,
 }
 
 impl<'d, T: GpoutPin> Gpout<'d, T> {
     /// Create new general purpose clock output.
     pub fn new(gpout: Peri<'d, T>) -> Self {
-        #[cfg(feature = "rp2040")]
-        gpout.gpio().ctrl().write(|w| w.set_funcsel(0x08));
-
-        // On RP2350 GPOUT changed from F8 toF9
+        let number = gpout.number() as u8;
+        let mut pin = Flex::new_unconfigured(gpout);
+        pin.set_function(GPCLK_FUNCSEL);
         #[cfg(feature = "_rp235x")]
-        gpout.gpio().ctrl().write(|w| w.set_funcsel(0x09));
+        pin.write_pad(|_| {});
 
-        #[cfg(feature = "_rp235x")]
-        gpout.pad_ctrl().write(|w| {
-            w.set_iso(false);
-        });
+        Self {
+            _pin: pin,
+            number,
+            _phantom: PhantomData,
+        }
+    }
 
-        Self { gpout }
+    fn number(&self) -> usize {
+        self.number as usize
     }
 
     /// Set clock divider.
     #[cfg(feature = "rp2040")]
     pub fn set_div(&self, int: u32, frac: u8) {
         let c = pac::CLOCKS;
-        c.clk_gpout_div(self.gpout.number()).write(|w| {
+        c.clk_gpout_div(self.number()).write(|w| {
             w.set_int(int);
             w.set_frac(frac);
         });
@@ -1733,7 +1728,7 @@ impl<'d, T: GpoutPin> Gpout<'d, T> {
     #[cfg(feature = "_rp235x")]
     pub fn set_div(&self, int: u16, frac: u16) {
         let c = pac::CLOCKS;
-        c.clk_gpout_div(self.gpout.number()).write(|w| {
+        c.clk_gpout_div(self.number()).write(|w| {
             w.set_int(int);
             w.set_frac(frac);
         });
@@ -1742,7 +1737,7 @@ impl<'d, T: GpoutPin> Gpout<'d, T> {
     /// Set clock source.
     pub fn set_src(&self, src: GpoutSrc) {
         let c = pac::CLOCKS;
-        c.clk_gpout_ctrl(self.gpout.number()).modify(|w| {
+        c.clk_gpout_ctrl(self.number()).modify(|w| {
             w.set_auxsrc(ClkGpoutCtrlAuxsrc::from_bits(src as _));
         });
     }
@@ -1750,7 +1745,7 @@ impl<'d, T: GpoutPin> Gpout<'d, T> {
     /// Enable clock.
     pub fn enable(&self) {
         let c = pac::CLOCKS;
-        c.clk_gpout_ctrl(self.gpout.number()).modify(|w| {
+        c.clk_gpout_ctrl(self.number()).modify(|w| {
             w.set_enable(true);
         });
     }
@@ -1758,7 +1753,7 @@ impl<'d, T: GpoutPin> Gpout<'d, T> {
     /// Disable clock.
     pub fn disable(&self) {
         let c = pac::CLOCKS;
-        c.clk_gpout_ctrl(self.gpout.number()).modify(|w| {
+        c.clk_gpout_ctrl(self.number()).modify(|w| {
             w.set_enable(false);
         });
     }
@@ -1766,7 +1761,7 @@ impl<'d, T: GpoutPin> Gpout<'d, T> {
     /// Clock frequency.
     pub fn get_freq(&self) -> u32 {
         let c = pac::CLOCKS;
-        let src = c.clk_gpout_ctrl(self.gpout.number()).read().auxsrc();
+        let src = c.clk_gpout_ctrl(self.number()).read().auxsrc();
 
         let base = match src {
             ClkGpoutCtrlAuxsrc::ClksrcPllSys => pll_sys_freq(),
@@ -1783,7 +1778,7 @@ impl<'d, T: GpoutPin> Gpout<'d, T> {
             _ => unreachable!(),
         };
 
-        let div = c.clk_gpout_div(self.gpout.number()).read();
+        let div = c.clk_gpout_div(self.number()).read();
         let int = if div.int() == 0 { 0xFFFF } else { div.int() } as u64;
         let frac = div.frac() as u64;
 
@@ -1794,11 +1789,6 @@ impl<'d, T: GpoutPin> Gpout<'d, T> {
 impl<'d, T: GpoutPin> Drop for Gpout<'d, T> {
     fn drop(&mut self) {
         self.disable();
-        self.gpout.pad_ctrl().write(|_| {});
-        self.gpout
-            .gpio()
-            .ctrl()
-            .write(|w| w.set_funcsel(pac::io::vals::Gpio0CtrlFuncsel::Null as _));
     }
 }
 
@@ -1823,12 +1813,16 @@ impl RoscRng {
 
     /// Get a random u32
     pub fn next_u32(&mut self) -> u32 {
-        rand_core_09::impls::next_u32_via_fill(self)
+        let mut bytes = [0; 4];
+        self.fill_bytes(&mut bytes);
+        u32::from_le_bytes(bytes)
     }
 
     /// Get a random u64
     pub fn next_u64(&mut self) -> u64 {
-        rand_core_09::impls::next_u64_via_fill(self)
+        let mut bytes = [0; 8];
+        self.fill_bytes(&mut bytes);
+        u64::from_le_bytes(bytes)
     }
 
     /// Fill a slice with random bytes
@@ -1836,43 +1830,6 @@ impl RoscRng {
         dest.fill_with(Self::next_u8)
     }
 }
-
-impl rand_core_06::RngCore for RoscRng {
-    fn next_u32(&mut self) -> u32 {
-        self.next_u32()
-    }
-
-    fn next_u64(&mut self) -> u64 {
-        self.next_u64()
-    }
-
-    fn fill_bytes(&mut self, dest: &mut [u8]) {
-        self.fill_bytes(dest);
-    }
-
-    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rand_core_06::Error> {
-        self.fill_bytes(dest);
-        Ok(())
-    }
-}
-
-impl rand_core_06::CryptoRng for RoscRng {}
-
-impl rand_core_09::RngCore for RoscRng {
-    fn next_u32(&mut self) -> u32 {
-        self.next_u32()
-    }
-
-    fn next_u64(&mut self) -> u64 {
-        self.next_u64()
-    }
-
-    fn fill_bytes(&mut self, dest: &mut [u8]) {
-        self.fill_bytes(dest);
-    }
-}
-
-impl rand_core_09::CryptoRng for RoscRng {}
 
 impl rand_core_10::TryRng for RoscRng {
     type Error = core::convert::Infallible;
@@ -1897,7 +1854,7 @@ impl rand_core_10::TryCryptoRng for RoscRng {}
 /// and can only be exited through resets, dormant-wake GPIO interrupts,
 /// and RTC interrupts. If RTC is clocked from an internal clock source
 /// it will be stopped and not function as a wakeup source.
-#[cfg(all(target_arch = "arm"))]
+#[cfg(target_arch = "arm")]
 pub fn dormant_sleep() {
     struct Set<T: Copy, F: Fn()>(Reg<T, RW>, T, F);
 

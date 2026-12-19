@@ -1,43 +1,41 @@
 #![no_std]
 #![no_main]
+
 use defmt::{info, unwrap};
 use defmt_rtt as _;
 use embassy_executor::Spawner;
-use embassy_stm32::flash::Flash;
+use embassy_stm32::flash::{EDATA_ERASE_SIZE, Flash};
 use panic_probe as _;
-
-const TEST_OFFSET: u32 = 0;
-const TEST_PAGE: u8 = 0;
 
 #[embassy_executor::main]
 async fn main(_spawner: Spawner) {
     let p = embassy_stm32::init(Default::default());
-    let mut f = Flash::new_blocking(p.FLASH);
+    info!("Hello EDATA!");
 
-    info!("STM32C5 EDATA example");
+    // The EDATA area of bank 2, so the CPU can keep running from bank 1 while it's written.
+    let mut edata = Flash::new_blocking(p.FLASH, Default::default())
+        .into_blocking_regions()
+        .edata_bank2;
 
-    if !f.edata_is_enabled() {
-        panic!("EDATA is disabled; enable EDATA_EN in the option bytes");
+    if edata.capacity() == 0 {
+        defmt::panic!("EDATA is disabled, set EDATA_EN in the option bytes");
     }
+    info!("EDATA size: {} bytes", edata.capacity());
 
-    info!("Erasing EDATA bank 1, page 0...");
-    unwrap!(f.edata_erase_page(embassy_stm32::flash::EDataBank::Bank1, TEST_PAGE));
+    info!("Erasing...");
+    unwrap!(edata.blocking_erase(0, EDATA_ERASE_SIZE as u32));
 
-    let expected: [u16; 4] = [0x1234, 0x5678, 0xabcd, 0xef01];
+    // Erased locations read as 0xFF.
+    let mut buf = [0u8; 8];
+    unwrap!(edata.blocking_read(0, &mut buf));
+    info!("Read after erase: {=[u8]:x}", buf);
 
-    info!("writing EDATA...");
-    unwrap!(f.edata_write_u16_slice(embassy_stm32::flash::EDataBank::Bank1, TEST_OFFSET, &expected));
+    info!("Writing...");
+    unwrap!(edata.blocking_write(0, &[1, 2, 3, 4, 5, 6, 7, 8]));
 
-    info!("Reading EDATA...");
-    let mut actual = [0u16; 4];
-    unwrap!(f.edata_read_u16_slice(embassy_stm32::flash::EDataBank::Bank1, TEST_OFFSET, &mut actual));
+    unwrap!(edata.blocking_read(0, &mut buf));
+    info!("Read: {=[u8]:x}", buf);
+    assert_eq!(buf, [1, 2, 3, 4, 5, 6, 7, 8]);
 
-    info!("Read values: {:?}", actual);
-    assert_eq!(actual, expected);
-
-    info!("EDATA test succeeded!");
-
-    loop {
-        cortex_m::asm::wfi();
-    }
+    info!("Success!");
 }

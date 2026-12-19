@@ -13,7 +13,8 @@ use embassy_rp::bind_interrupts;
 use embassy_rp::peripherals::USB;
 use embassy_rp::uid::uid_hex;
 use embassy_rp::usb::{Driver, Instance, InterruptHandler};
-use embassy_usb::class::midi::{MidiClass, MidiClassConfig, MidiClassState, MidiPacketReader, MidiPacketWriter};
+use embassy_usb::class::midi::device::{MidiClass, MidiClassConfig, MidiClassState};
+use embassy_usb::class::midi::{MidiPacketReader, MidiPacketWriter};
 use embassy_usb::driver::EndpointError;
 use embassy_usb::{Builder, Config};
 use panic_probe as _;
@@ -100,7 +101,7 @@ impl From<EndpointError> for Disconnected {
     fn from(val: EndpointError) -> Self {
         match val {
             EndpointError::BufferOverflow => panic!("Buffer overflow"),
-            EndpointError::Disabled => Disconnected {},
+            _ => Disconnected {},
         }
     }
 }

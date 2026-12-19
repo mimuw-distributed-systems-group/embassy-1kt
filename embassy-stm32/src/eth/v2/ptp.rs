@@ -206,7 +206,6 @@ impl<T: Instance> PtpClock<T> {
         mac.macier().modify(|w| w.set_tsie(false));
         mac.mactscr().modify(|w| w.set_tsena(false));
         mac.macssir().write(|w| {
-            w.set_snsinc(0);
             w.set_ssinc(self.rate.increment.nanos());
         });
         self.set_addend(self.rate.nominal_addend);

@@ -4,8 +4,8 @@ use core::sync::atomic::{Ordering, compiler_fence};
 use core::task::Poll;
 
 use embassy_embedded_hal::SetConfig;
+use embassy_futures::select::{Either, select};
 use embedded_io_async::ReadReady;
-use futures_util::future::{Either, select};
 
 #[cfg(not(any(usart_v3, usart_v4)))]
 use super::rdr;
@@ -13,10 +13,11 @@ use super::{
     Config, ConfigError, Error, Info, State, UartRx, UsartWord, clear_interrupt_flags, flush, reconfigure,
     set_baudrate, sr,
 };
-use crate::dma::{ReadableRingBuffer, RingBufferError};
+use crate::dma::{ReadableRingBuffer, RingBufferError, RingBufferTableSlot};
 use crate::gpio::Flex;
+use crate::interrupt::InterruptExt;
 use crate::mode::Async;
-use crate::rcc::WakeGuard;
+use crate::rcc::{MaybeWakeGuard, PowerMode};
 use crate::time::Hertz;
 use crate::usart::Regs;
 
@@ -85,7 +86,7 @@ pub struct RingBufferedUartRx<'d, W: UsartWord = u8> {
     info: &'static Info,
     state: &'static State,
     kernel_clock: Hertz,
-    _wake_guard: WakeGuard,
+    wake_guard: MaybeWakeGuard,
     _rx: Option<Flex<'d>>,
     _rts: Option<Flex<'d>>,
     ring_buf: ReadableRingBuffer<'d, W>,
@@ -109,7 +110,11 @@ impl<'d> UartRx<'d, Async> {
     /// `[u16]` buffer for 9 data bits. A `[u16]` buffer requires
     /// [`DataBits::DataBits9`](crate::usart::DataBits::DataBits9) to be useful;
     /// with a narrower word size the high-order bits of each received word are zero.
-    pub fn into_ring_buffered<W: UsartWord>(mut self, dma_buf: &'d mut [W]) -> RingBufferedUartRx<'d, W> {
+    pub fn into_ring_buffered<W: UsartWord>(
+        mut self,
+        dma_buf: &'d mut [W],
+        slot: &'d mut RingBufferTableSlot,
+    ) -> RingBufferedUartRx<'d, W> {
         assert!(!dma_buf.is_empty() && dma_buf.len() <= 0xFFFF);
 
         let opts = Default::default();
@@ -122,11 +127,11 @@ impl<'d> UartRx<'d, Async> {
         let info = self.info;
         let state = self.state;
         let kernel_clock = self.kernel_clock;
-        let ring_buf = unsafe { ReadableRingBuffer::new(rx_dma, request, W::rdr_ptr(info.regs), dma_buf, opts) };
+        let ring_buf = unsafe { ReadableRingBuffer::new(rx_dma, request, W::rdr_ptr(info.regs), dma_buf, slot, opts) };
         let rx = unsafe { self.rx.as_ref().map(|x| x.clone_unchecked()) };
         let rts = unsafe { self.rts.as_ref().map(|x| x.clone_unchecked()) };
 
-        let wake_guard = self.info.rcc.wake_guard();
+        let wake_guard = MaybeWakeGuard::new(PowerMode::Sleep);
 
         // Don't disable the clock
         mem::forget(self);
@@ -135,7 +140,7 @@ impl<'d> UartRx<'d, Async> {
             info,
             state,
             kernel_clock,
-            _wake_guard: wake_guard,
+            wake_guard,
             _rx: rx,
             _rts: rts,
             ring_buf,
@@ -157,6 +162,8 @@ impl<'d, W: UsartWord> RingBufferedUartRx<'d, W> {
     /// Note: This is also done automatically by the read functions if
     /// required.
     pub fn start(&mut self) {
+        self.wake_guard.enable();
+
         // Clear the buffer so that it is ready to receive data
         compiler_fence(Ordering::SeqCst);
         self.ring_buf.start();
@@ -179,12 +186,11 @@ impl<'d, W: UsartWord> RingBufferedUartRx<'d, W> {
         });
     }
 
-    /// Stop DMA backed UART receiver
+    /// Stop DMA backed UART receiver and release its low-power Stop blocker.
     pub fn stop(&mut self) {
-        self.ring_buf.stop();
-
         let r = self.info.regs;
-        // clear all interrupts and DMA Rx Request
+        // Clear all RX interrupts and DMA Rx Request before pausing DMA so
+        // no new flags latch while the channel drains.
         r.cr1().modify(|w| {
             // disable RXNE interrupt
             w.set_rxneie(false);
@@ -192,13 +198,24 @@ impl<'d, W: UsartWord> RingBufferedUartRx<'d, W> {
             w.set_peie(false);
             // disable idle line interrupt
             w.set_idleie(false);
+            #[cfg(any(usart_v3, usart_v4))]
+            w.set_uesm(false);
         });
         r.cr3().modify(|w| {
             // disable Error Interrupt: (Frame error, Noise error, Overrun error)
             w.set_eie(false);
             // disable DMA Rx Request
             w.set_dmar(false);
+            #[cfg(any(usart_v3, usart_v4))]
+            w.set_wufie(false);
         });
+
+        self.ring_buf.stop();
+
+        #[cfg(any(usart_v3, usart_v4))]
+        super::clear_rx_flags(r, sr(r).read());
+        self.info.interrupt.unpend();
+        self.wake_guard.disable();
 
         compiler_fence(Ordering::SeqCst);
     }
@@ -217,15 +234,16 @@ impl<'d, W: UsartWord> RingBufferedUartRx<'d, W> {
 
     /// (Re-)start DMA and Uart if it is not running (has not been started yet or has failed), and
     /// check for errors in status register. Error flags are checked/cleared first.
-    fn start_dma_or_check_errors(&mut self) -> Result<(), Error> {
+    fn start_dma_and_check_errors(&mut self) -> Result<(), Error> {
         let r = self.info.regs;
 
-        if check_idle_and_errors(r)?.1 {
-            self.state.tc_flag.store(true, Ordering::Release);
-            self.state.tx_waker.wake();
-        }
+        let status = check_idle_and_errors(r);
         if !r.cr3().read().dmar() {
             self.start();
+        }
+        if status?.1 {
+            self.state.tc_flag.store(true, Ordering::Release);
+            self.state.tx_waker.wake();
         }
         Ok(())
     }
@@ -242,7 +260,7 @@ impl<'d, W: UsartWord> RingBufferedUartRx<'d, W> {
     /// It must be started again by calling `start_uart()` or by
     /// calling a read function again.
     pub async fn read(&mut self, buf: &mut [W]) -> Result<usize, Error> {
-        self.start_dma_or_check_errors()?;
+        self.start_dma_and_check_errors()?;
 
         // In half-duplex mode, we need to disable the Transmitter and enable the Receiver
         // since they can't operate simultaneously on the shared line
@@ -330,11 +348,11 @@ impl<'d, W: UsartWord> RingBufferedUartRx<'d, W> {
 
             match select(uart, dma).await {
                 // UART woke with line idle
-                Either::Left((Ok(true), _)) => {
+                Either::First(Ok(true)) => {
                     return Ok(());
                 }
                 // UART woke without idle or error: word received
-                Either::Left((Ok(false), _)) => {
+                Either::First(Ok(false)) => {
                     let eager = self.state.eager_reads.load(Ordering::Relaxed);
                     if eager > 0 && self.ring_buf.len().unwrap_or(0) >= eager {
                         return Ok(());
@@ -343,11 +361,11 @@ impl<'d, W: UsartWord> RingBufferedUartRx<'d, W> {
                     }
                 }
                 // UART woke with error
-                Either::Left((Err(e), _)) => {
+                Either::First(Err(e)) => {
                     return Err(e);
                 }
                 // DMA woke
-                Either::Right(((), _)) => return Ok(()),
+                Either::Second(()) => return Ok(()),
             }
         }
     }

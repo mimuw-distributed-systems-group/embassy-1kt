@@ -3,16 +3,16 @@
 //! I2C driver.
 use core::future;
 use core::marker::PhantomData;
+use core::mem::DropGuard;
 use core::task::Poll;
 
-use embassy_hal_internal::drop::OnDrop;
 use embassy_hal_internal::{Peri, PeripheralType};
 use embassy_sync::waitqueue::AtomicWaker;
-use embassy_time::Timer;
+use embassy_time::{Duration, Instant, Timer};
 pub use embedded_hal_1::i2c::Operation;
 use pac::i2c;
 
-use crate::gpio::{AnyPin, Pin, SealedPin};
+use crate::gpio::{Flex, SIO_FUNCSEL};
 use crate::interrupt::Interrupt;
 use crate::interrupt::typelevel::{Binding, Interrupt as _};
 use crate::mode::{Async, Blocking, Mode};
@@ -38,6 +38,7 @@ pub enum AbortReason {
 /// I2C error
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
+#[non_exhaustive]
 pub enum Error {
     /// I2C abort with error
     Abort(AbortReason),
@@ -54,11 +55,14 @@ pub enum Error {
     /// Target i2c address is reserved
     #[deprecated = "embassy_rp no longer prevents accesses to reserved addresses."]
     AddressReserved(u16),
+    /// Operation timed out
+    Timeout,
 }
 
 /// I2C Config error
 #[derive(Debug, PartialEq, Eq, Copy, Clone)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
+#[non_exhaustive]
 pub enum ConfigError {
     /// Max i2c speed is 1MHz
     FrequencyTooHigh,
@@ -135,6 +139,8 @@ pub struct Config {
     /// Using external pullup resistors is recommended for I2C. If you do
     /// have external pullups you should not enable this.
     pub scl_pullup: bool,
+    /// Timeout for I2C operations.
+    pub timeout: Duration,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -142,9 +148,50 @@ impl Default for Config {
             frequency: Hertz(100_000),
             sda_pullup: true,
             scl_pullup: true,
+            timeout: Duration::from_millis(1000),
         }
     }
 }
+/// Reject empty operations up front: one partway through would leave the bus held with no STOP.
+fn check_operations(operations: &[Operation<'_>]) -> Result<(), Error> {
+    check_lens(operations.iter().map(|op| match op {
+        Operation::Read(buf) => (true, buf.len()),
+        Operation::Write(buf) => (false, buf.len()),
+    }))
+}
+
+fn check_lens(lens: impl Iterator<Item = (bool, usize)>) -> Result<(), Error> {
+    for (is_read, len) in lens {
+        if len == 0 {
+            return Err(if is_read {
+                Error::InvalidReadBufferLength
+            } else {
+                Error::InvalidWriteBufferLength
+            });
+        }
+    }
+    Ok(())
+}
+
+#[derive(Copy, Clone)]
+struct Timeout {
+    deadline: Instant,
+}
+
+impl Timeout {
+    #[inline]
+    fn new(duration: Duration) -> Self {
+        Self {
+            deadline: Instant::now() + duration,
+        }
+    }
+
+    #[inline]
+    fn expired(self) -> bool {
+        Instant::now() > self.deadline
+    }
+}
+
 /// Size of I2C FIFO.
 pub const FIFO_SIZE: u8 = 16;
 
@@ -152,8 +199,9 @@ pub const FIFO_SIZE: u8 = 16;
 pub struct I2c<'d, M: Mode> {
     info: &'static Info,
     phantom: PhantomData<(&'d mut (), M)>,
-    sda: Peri<'d, AnyPin>,
-    scl: Peri<'d, AnyPin>,
+    sda: Flex<'d>,
+    scl: Flex<'d>,
+    timeout: Duration,
 }
 
 impl<M: Mode> core::fmt::Debug for I2c<'_, M> {
@@ -172,8 +220,19 @@ impl<'d> I2c<'d, Blocking> {
         sda: Peri<'d, impl SdaPin<T>>,
         config: Config,
     ) -> Self {
-        Self::new_inner(T::info(), scl.into(), sda.into(), config)
+        Self::new_inner(
+            T::info(),
+            Flex::new_unconfigured(scl),
+            Flex::new_unconfigured(sda),
+            config,
+        )
     }
+}
+
+async fn with_timeout(timeout: Duration, f: impl future::Future<Output = Result<(), Error>>) -> Result<(), Error> {
+    embassy_time::with_timeout(timeout, f)
+        .await
+        .unwrap_or(Err(Error::Timeout))
 }
 
 impl<'d> I2c<'d, Async> {
@@ -186,7 +245,7 @@ impl<'d> I2c<'d, Async> {
         config: Config,
     ) -> Self {
         let info = T::info();
-        let i2c = Self::new_inner(info, scl.into(), sda.into(), config);
+        let i2c = Self::new_inner(info, Flex::new_unconfigured(scl), Flex::new_unconfigured(sda), config);
 
         let r = info.regs;
 
@@ -220,6 +279,10 @@ impl<'d> I2c<'d, Async> {
     }
 
     async fn read_async_internal(&mut self, buffer: &mut [u8], restart: bool, send_stop: bool) -> Result<(), Error> {
+        with_timeout(self.timeout, self.read_async_inner(buffer, restart, send_stop)).await
+    }
+
+    async fn read_async_inner(&mut self, buffer: &mut [u8], restart: bool, send_stop: bool) -> Result<(), Error> {
         if buffer.is_empty() {
             return Err(Error::InvalidReadBufferLength);
         }
@@ -232,7 +295,7 @@ impl<'d> I2c<'d, Async> {
         let mut abort_reason = Ok(());
 
         // Cancel-safety
-        let on_drop = OnDrop::new(|| {
+        let on_drop = DropGuard::new((), |()| {
             // Abort
             p.ic_enable().write(|w| {
                 w.set_abort(true);
@@ -308,7 +371,7 @@ impl<'d> I2c<'d, Async> {
         }
 
         let res = self.wait_stop_det(abort_reason, send_stop).await;
-        on_drop.defuse();
+        DropGuard::dismiss(on_drop);
         res
     }
 
@@ -317,12 +380,19 @@ impl<'d> I2c<'d, Async> {
         bytes: impl IntoIterator<Item = u8>,
         send_stop: bool,
     ) -> Result<(), Error> {
+        with_timeout(self.timeout, self.write_async_inner(bytes, send_stop)).await
+    }
+
+    async fn write_async_inner(&mut self, bytes: impl IntoIterator<Item = u8>, send_stop: bool) -> Result<(), Error> {
         let p = self.info.regs;
 
         let mut bytes = bytes.into_iter().peekable();
+        if bytes.peek().is_none() {
+            return Err(Error::InvalidWriteBufferLength);
+        }
 
         // Cancel-safety
-        let on_drop = OnDrop::new(|| {
+        let on_drop = DropGuard::new((), |()| {
             // Abort
             p.ic_enable().write(|w| {
                 w.set_abort(true);
@@ -378,7 +448,7 @@ impl<'d> I2c<'d, Async> {
         };
 
         let res = self.wait_stop_det(res, send_stop).await;
-        on_drop.defuse();
+        DropGuard::dismiss(on_drop);
         res
     }
 
@@ -454,6 +524,7 @@ impl<'d> I2c<'d, Async> {
         if operations.is_empty() {
             return Ok(());
         }
+        check_operations(operations)?;
 
         self.setup_with_recovery(address.into()).await?;
 
@@ -485,15 +556,11 @@ impl<T: Instance> interrupt::typelevel::Handler<T::Interrupt> for InterruptHandl
     }
 }
 
-pub(crate) fn set_up_i2c_pin<P, T>(pin: &P, pullup: bool)
-where
-    P: core::ops::Deref<Target = T>,
-    T: crate::gpio::Pin,
-{
-    pin.gpio().ctrl().write(|w| w.set_funcsel(3));
-    pin.pad_ctrl().write(|w| {
-        #[cfg(feature = "_rp235x")]
-        w.set_iso(false);
+/// I2C function select.
+const I2C_FUNCSEL: u8 = 3;
+
+pub(crate) fn set_up_i2c_pin(pin: &mut Flex<'_>, pullup: bool) {
+    pin.write_pad(|w| {
         w.set_schmitt(true);
         w.set_slewfast(false);
         w.set_ie(true);
@@ -501,23 +568,25 @@ where
         w.set_pue(pullup);
         w.set_pde(false);
     });
+    pin.set_function(I2C_FUNCSEL);
 }
 
 impl<'d, M: Mode> I2c<'d, M> {
-    fn new_inner(info: &'static Info, scl: Peri<'d, AnyPin>, sda: Peri<'d, AnyPin>, config: Config) -> Self {
+    fn new_inner(info: &'static Info, mut scl: Flex<'d>, mut sda: Flex<'d>, config: Config) -> Self {
         let reset = (info.reset)();
         crate::reset::reset(reset);
         crate::reset::unreset_wait(reset);
 
         // Configure SCL & SDA pins
-        set_up_i2c_pin(&scl, config.scl_pullup);
-        set_up_i2c_pin(&sda, config.sda_pullup);
+        set_up_i2c_pin(&mut scl, config.scl_pullup);
+        set_up_i2c_pin(&mut sda, config.sda_pullup);
 
         let mut me = Self {
             info,
             phantom: PhantomData,
             scl,
             sda,
+            timeout: config.timeout,
         };
 
         if let Err(e) = me.set_config_inner(&config) {
@@ -532,9 +601,12 @@ impl<'d, M: Mode> I2c<'d, M> {
             return Err(ConfigError::FrequencyTooHigh);
         }
 
+        self.timeout = config.timeout;
+
         let p = self.info.regs;
 
         p.ic_enable().write(|w| w.set_enable(false));
+        self.wait_ic_en_clear();
 
         // Configure baudrate
 
@@ -593,20 +665,27 @@ impl<'d, M: Mode> I2c<'d, M> {
     }
 
     fn is_scl_low(&self) -> bool {
-        self.scl.sio_in().read() & (1 << (self.scl.pin() % 32)) == 0
+        self.scl.is_low()
     }
 
     fn is_sda_low(&self) -> bool {
-        self.sda.sio_in().read() & (1 << (self.sda.pin() % 32)) == 0
+        self.sda.is_low()
     }
 
-    fn setup(&self, addr: Address, ignore_lockup: bool) -> Result<(), Error> {
+    fn setup(&mut self, addr: Address, ignore_lockup: bool) -> Result<(), Error> {
         addr.check()?;
 
         let ten_bit = addr.is_ten_bit();
 
         let p = self.info.regs;
         p.ic_enable().write(|w| w.set_enable(false));
+
+        // IC_TAR and IC_CON only change while disabled; a timed out transfer may still be shutting down.
+        if !self.wait_ic_en_clear() {
+            return Err(Error::Timeout);
+        }
+        // Discard the abort a cancelled or timed out transfer latched while shutting down.
+        self.read_and_clear_abort_reason().ok();
 
         if !ignore_lockup {
             if self.is_sda_low() {
@@ -623,33 +702,97 @@ impl<'d, M: Mode> I2c<'d, M> {
         Ok(())
     }
 
+    /// calc time to tx one byte (9 SCL periods).
+    fn byte_time(&self) -> Duration {
+        let p = self.info.regs;
+        let period = u64::from(p.ic_fs_scl_hcnt().read().ic_fs_scl_hcnt())
+            + u64::from(p.ic_fs_scl_lcnt().read().ic_fs_scl_lcnt());
+        Duration::from_micros(9 * period * 1_000_000 / u64::from(crate::clocks::clk_peri_freq()))
+    }
+
+    fn settle_timeout(&self) -> Timeout {
+        Timeout::new(self.byte_time() * 2)
+    }
+
+    fn wait_ic_en_clear(&self) -> bool {
+        let timeout = self.settle_timeout();
+        while self.info.regs.ic_enable_status().read().ic_en() {
+            if timeout.expired() {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Check deadline and abort/release bus on timeout.
+    fn check_timeout(&mut self, timeout: Timeout) -> Result<(), Error> {
+        if !timeout.expired() {
+            return Ok(());
+        }
+
+        // timed out, abort and release bus.
+        let p = self.info.regs;
+        p.ic_enable().write(|w| {
+            w.set_abort(true);
+            w.set_enable(true);
+        });
+        // wait for abort to take effect.
+        let settle = self.settle_timeout();
+        while p.ic_enable().read().abort() && !settle.expired() {}
+        // disable.
+        p.ic_enable().write(|w| w.set_enable(false));
+        // wait for disable to take effect.
+        self.wait_ic_en_clear();
+        self.read_and_clear_abort_reason().ok();
+        Err(Error::Timeout)
+    }
+
+    /// Disable the controller and wait until it releases the bus
+    async fn wait_disabled(&self) -> Result<(), Error> {
+        let p = self.info.regs;
+        p.ic_enable().write(|w| w.set_enable(false));
+
+        // One byte (9 SCL periods) may still be in flight, plus a stretched clock.
+        let timeout = self.settle_timeout();
+        while p.ic_enable_status().read().ic_en() {
+            // A slave stretching the clock may still timeout.
+            if timeout.expired() {
+                return Err(Error::Timeout);
+            }
+            Timer::after_micros(10).await;
+        }
+        Ok(())
+    }
+
     async fn setup_with_recovery(&mut self, addr: Address) -> Result<(), Error> {
+        // wait for bus to be released.
+        self.wait_disabled().await?;
         let setup_result = self.setup(addr, false);
         if setup_result == Err(Error::SDAHeldLow) {
             #[cfg(feature = "defmt")]
             defmt::warn!("SDA held low, attempting recovery");
-            // Cancel safety
-            let on_drop = OnDrop::new(|| {
+            // Cancel safety. The closure can't borrow the `Flex`es while the code below uses them,
+            // so it works on the pin numbers.
+            let (scl, sda) = (self.scl.pin_number(), self.sda.pin_number());
+            let on_drop = DropGuard::new((), move |()| {
                 // Set back to i2c mode
-                self.scl.gpio().ctrl().write(|w| w.set_funcsel(3));
-                self.sda.gpio().ctrl().write(|w| w.set_funcsel(3));
+                scl.gpio().ctrl().modify(|w| w.set_funcsel(I2C_FUNCSEL));
+                sda.gpio().ctrl().modify(|w| w.set_funcsel(I2C_FUNCSEL));
             });
 
-            let scl_pin_bit = 1 << (self.scl.pin() % 32);
-            let sda_pin_bit = 1 << (self.sda.pin() % 32);
             // Set low and flip between input for high and output for low
-            self.scl.sio_out().value_clr().write_value(scl_pin_bit);
-            self.sda.sio_out().value_clr().write_value(sda_pin_bit);
-            self.scl.sio_oe().value_clr().write_value(scl_pin_bit); // Input => High
-            self.sda.sio_oe().value_clr().write_value(sda_pin_bit); // Input => High
+            self.scl.set_low();
+            self.sda.set_low();
+            self.scl.set_as_input(); // High
+            self.sda.set_as_input(); // High
             // Switch to sio mode
-            self.scl.gpio().ctrl().write(|w| w.set_funcsel(0x05));
-            self.sda.gpio().ctrl().write(|w| w.set_funcsel(0x05));
+            self.scl.set_function(SIO_FUNCSEL);
+            self.sda.set_function(SIO_FUNCSEL);
             // Attempt automatic recovery
             for _ in 0..9 {
-                self.scl.sio_oe().value_set().write_value(scl_pin_bit); // Low
+                self.scl.set_as_output(); // Low
                 Timer::after_micros(5).await;
-                self.scl.sio_oe().value_clr().write_value(scl_pin_bit); // High
+                self.scl.set_as_input(); // High
                 Timer::after_micros(5).await;
                 if !self.is_sda_low() {
                     // Recovery successful
@@ -660,9 +803,9 @@ impl<'d, M: Mode> I2c<'d, M> {
             }
             if !self.is_sda_low() {
                 // Send a stop
-                self.sda.sio_oe().value_set().write_value(sda_pin_bit); // Low
+                self.sda.set_as_output(); // Low
                 Timer::after_micros(5).await;
-                self.sda.sio_oe().value_clr().write_value(sda_pin_bit); // High
+                self.sda.set_as_input(); // High
                 Timer::after_micros(5).await;
             }
             // Reset gpio config
@@ -719,6 +862,8 @@ impl<'d, M: Mode> I2c<'d, M> {
     }
 
     fn read_blocking_internal(&mut self, read: &mut [u8], restart: bool, send_stop: bool) -> Result<(), Error> {
+        let timeout = Timeout::new(self.timeout);
+
         if read.is_empty() {
             return Err(Error::InvalidReadBufferLength);
         }
@@ -730,7 +875,9 @@ impl<'d, M: Mode> I2c<'d, M> {
             let last = i == lastindex;
 
             // wait until there is space in the FIFO to write the next byte
-            while self.tx_fifo_full() {}
+            while self.tx_fifo_full() {
+                self.check_timeout(timeout)?;
+            }
 
             p.ic_data_cmd().write(|w| {
                 w.set_restart(restart && first);
@@ -740,6 +887,7 @@ impl<'d, M: Mode> I2c<'d, M> {
             });
 
             while self.rx_fifo_len() == 0 {
+                self.check_timeout(timeout)?;
                 self.read_and_clear_abort_reason()?;
             }
 
@@ -750,6 +898,8 @@ impl<'d, M: Mode> I2c<'d, M> {
     }
 
     fn write_blocking_internal(&mut self, write: &[u8], send_stop: bool) -> Result<(), Error> {
+        let timeout = Timeout::new(self.timeout);
+
         if write.is_empty() {
             return Err(Error::InvalidWriteBufferLength);
         }
@@ -768,22 +918,31 @@ impl<'d, M: Mode> I2c<'d, M> {
             // internal shift register has completed. For this to function
             // correctly, the TX_EMPTY_CTRL flag in IC_CON must be set. The
             // TX_EMPTY_CTRL flag was set in i2c_init.
-            while !p.ic_raw_intr_stat().read().tx_empty() {}
+            while !p.ic_raw_intr_stat().read().tx_empty() {
+                self.check_timeout(timeout)?;
+            }
 
-            let abort_reason = self.read_and_clear_abort_reason();
+            let mut abort_reason = self.read_and_clear_abort_reason();
 
             if abort_reason.is_err() || (send_stop && last) {
                 // If the transaction was aborted or if it completed
                 // successfully wait until the STOP condition has occurred.
 
-                while !p.ic_raw_intr_stat().read().stop_det() {}
+                while !p.ic_raw_intr_stat().read().stop_det() {
+                    self.check_timeout(timeout)?;
+                }
 
                 p.ic_clr_stop_det().read();
+
+                // Recheck abort, may be triggered while waiting.
+                if abort_reason.is_ok() {
+                    abort_reason = self.read_and_clear_abort_reason();
+                }
             }
 
             // Note the hardware issues a STOP automatically on an abort
             // condition. Note also the hardware clears RX FIFO as well as
-            // TX on abort, ecause we set hwparam
+            // TX on abort, because we set hwparam
             // IC_AVOID_RX_FIFO_FLUSH_ON_TX_ABRT to 0.
             abort_reason?;
         }
@@ -829,6 +988,7 @@ impl<'d, M: Mode> I2c<'d, M> {
         if operations.is_empty() {
             return Ok(());
         }
+        check_operations(operations)?;
 
         self.setup(address.into(), false)?;
         for i in 0..operations.len() {
@@ -874,6 +1034,12 @@ impl<'d, M: Mode> embedded_hal_02::blocking::i2c::Transactional for I2c<'d, M> {
         address: u8,
         operations: &mut [embedded_hal_02::blocking::i2c::Operation<'_>],
     ) -> Result<(), Self::Error> {
+        use embedded_hal_02::blocking::i2c::Operation as Op;
+        check_lens(operations.iter().map(|op| match op {
+            Op::Read(buf) => (true, buf.len()),
+            Op::Write(buf) => (false, buf.len()),
+        }))?;
+
         self.setup(address.into(), false)?;
         for i in 0..operations.len() {
             let last = i == operations.len() - 1;
@@ -904,6 +1070,7 @@ impl embedded_hal_1::i2c::Error for Error {
             Self::SCLHeldLow => embedded_hal_1::i2c::ErrorKind::Bus,
             #[allow(deprecated)]
             Self::AddressReserved(_) => embedded_hal_1::i2c::ErrorKind::Other,
+            Self::Timeout => embedded_hal_1::i2c::ErrorKind::Other,
         }
     }
 }

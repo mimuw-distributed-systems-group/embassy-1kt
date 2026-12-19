@@ -9,7 +9,7 @@ use std::task::{Context, Waker};
 
 use async_io::Async;
 use log::*;
-use xarxa_driver::{Capabilities, Driver, HardwareAddress, LinkState, NotSupported, PacketBuf};
+use xarxa_driver::{Capabilities, Driver, DriverBuf, HardwareAddress, LinkState, NotSupported, RxWanted};
 
 const ETHERNET_HEADER_LEN: usize = 14;
 
@@ -130,6 +130,7 @@ impl io::Write for TunTap {
 pub struct TunTapDevice {
     device: Async<TunTap>,
     hardware_address: [u8; 6],
+    rx_buf: Option<DriverBuf>,
 }
 
 impl TunTapDevice {
@@ -138,6 +139,7 @@ impl TunTapDevice {
         Ok(Self {
             device: Async::new(TunTap::new(name)?)?,
             hardware_address: [0x02, 0x03, 0x04, 0x05, 0x06, 0x07],
+            rx_buf: None,
         })
     }
 
@@ -167,12 +169,26 @@ impl Driver for TunTapDevice {
 
     fn register_waker(&mut self, waker: &Waker) -> Result<(), NotSupported> {
         let mut cx = Context::from_waker(waker);
-        let _ = self.device.poll_readable(&mut cx);
+        if self.device.poll_readable(&mut cx).is_ready() {
+            waker.wake_by_ref();
+        }
         Ok(())
     }
 
-    fn receive(&mut self) -> Option<PacketBuf> {
-        let mut buf = PacketBuf::try_new()?;
+    fn rx_wanted(&mut self) -> RxWanted {
+        let starved = self.rx_buf.is_none();
+        RxWanted {
+            count: starved as usize,
+            starved,
+        }
+    }
+
+    fn rx_give(&mut self, buf: DriverBuf) {
+        self.rx_buf = Some(buf);
+    }
+
+    fn receive(&mut self) -> Option<DriverBuf> {
+        let mut buf = self.rx_buf.take()?;
         let mtu = self.device.get_ref().mtu.min(buf.capacity());
         buf.set_len(mtu);
         match unsafe { self.device.get_mut() }.read(&mut buf) {
@@ -180,7 +196,10 @@ impl Driver for TunTapDevice {
                 buf.set_len(n);
                 Some(buf)
             }
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => None,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                self.rx_buf = Some(buf);
+                None
+            }
             Err(e) => panic!("read error: {:?}", e),
         }
     }
@@ -189,7 +208,7 @@ impl Driver for TunTapDevice {
         true
     }
 
-    fn transmit(&mut self, buf: PacketBuf) -> Result<(), PacketBuf> {
+    fn transmit(&mut self, buf: DriverBuf) -> Result<(), DriverBuf> {
         // todo handle WouldBlock with async
         match unsafe { self.device.get_mut() }.write(&buf) {
             Ok(_) => {}

@@ -5,11 +5,11 @@
 use core::cell::{RefCell, RefMut};
 use core::future::poll_fn;
 use core::marker::PhantomData;
+use core::mem::DropGuard;
 use core::ptr;
 use core::task::Poll;
 
 use critical_section::{CriticalSection, Mutex};
-use embassy_hal_internal::drop::OnDrop;
 use embassy_hal_internal::{Peri, PeripheralType};
 use embassy_sync::waitqueue::WakerRegistration;
 
@@ -141,7 +141,7 @@ impl<'d> Rng<'d, Async> {
         self.enable_irq();
         self.start();
 
-        let on_drop = OnDrop::new(|| {
+        let on_drop = DropGuard::new((), |()| {
             self.stop();
             self.disable_irq();
 
@@ -230,38 +230,6 @@ impl<'d, M: Mode> Drop for Rng<'d, M> {
         });
     }
 }
-
-impl<'d, M: Mode> rand_core_06::RngCore for Rng<'d, M> {
-    fn fill_bytes(&mut self, dest: &mut [u8]) {
-        self.blocking_fill_bytes(dest);
-    }
-    fn next_u32(&mut self) -> u32 {
-        self.blocking_next_u32()
-    }
-    fn next_u64(&mut self) -> u64 {
-        self.blocking_next_u64()
-    }
-    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rand_core_06::Error> {
-        self.blocking_fill_bytes(dest);
-        Ok(())
-    }
-}
-
-impl<'d, M: Mode> rand_core_06::CryptoRng for Rng<'d, M> {}
-
-impl<'d, M: Mode> rand_core_09::RngCore for Rng<'d, M> {
-    fn fill_bytes(&mut self, dest: &mut [u8]) {
-        self.blocking_fill_bytes(dest);
-    }
-    fn next_u32(&mut self) -> u32 {
-        self.blocking_next_u32()
-    }
-    fn next_u64(&mut self) -> u64 {
-        self.blocking_next_u64()
-    }
-}
-
-impl<'d, M: Mode> rand_core_09::CryptoRng for Rng<'d, M> {}
 
 impl<'d, M: Mode> rand_core_10::TryRng for Rng<'d, M> {
     type Error = core::convert::Infallible;

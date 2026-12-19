@@ -14,15 +14,11 @@ use embassy_executor::Spawner;
 
 teleprobe_meta::timeout!(60);
 
-#[cfg_attr(
-    feature = "stop",
-    embassy_executor::main(executor = "embassy_stm32::executor::Executor", entry = "cortex_m_rt::entry")
-)]
-#[cfg_attr(not(feature = "stop"), embassy_executor::main)]
+#[embassy_executor::main(executor = "common::Executor", entry = "cortex_m_rt::entry")]
 async fn main(_spawner: Spawner) {
     let _rng = crypto_pka::init();
 
-    crypto_pka::suites!(p256_arith, p384_arith);
+    crypto_pka::suites!(p256_arith, p256_decompress, p384_arith, p384_decompress);
 
     info!("Test OK");
     cortex_m::asm::bkpt();

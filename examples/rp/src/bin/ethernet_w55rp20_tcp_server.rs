@@ -11,14 +11,14 @@
 use defmt::*;
 use defmt_rtt as _;
 use embassy_executor::Spawner;
-use embassy_net::StackStorage;
 use embassy_net::tcp::{TcpListener, TcpSocket};
+use embassy_net::{StackStorage, StaticPool};
 use embassy_net_wiznet::chip::W5500;
 use embassy_net_wiznet::*;
 use embassy_rp::clocks::RoscRng;
-use embassy_rp::gpio::{Input, Level, Output, Pull};
+use embassy_rp::gpio::{self, Input, Level, Output, Pull};
 use embassy_rp::mode::Async;
-use embassy_rp::peripherals::{DMA_CH0, DMA_CH1, PIO0};
+use embassy_rp::peripherals::{DMA_CH0, DMA_CH1, PIN_24, PIO0};
 use embassy_rp::pio_programs::spi::Spi;
 use embassy_rp::spi::Config as SpiConfig;
 use embassy_rp::time::Hertz;
@@ -27,9 +27,10 @@ use embassy_time::{Delay, Duration};
 use embedded_hal_bus::spi::ExclusiveDevice;
 use embedded_io_async::Write;
 use panic_probe as _;
-use static_cell::StaticCell;
+use static_cell::{ConstStaticCell, StaticCell};
 
 bind_interrupts!(struct Irqs {
+    IO_IRQ_BANK0 => gpio::InterruptHandler<PIN_24>;
     PIO0_IRQ_0 => pio::InterruptHandler<PIO0>;
     DMA_IRQ_0 => embassy_rp::dma::InterruptHandler<DMA_CH0>, embassy_rp::dma::InterruptHandler<DMA_CH1>;
 });
@@ -40,7 +41,7 @@ async fn ethernet_task(
         'static,
         W5500,
         ExclusiveDevice<Spi<'static, PIO0, 0, Async>, Output<'static>, Delay>,
-        Input<'static>,
+        Input<'static, Async>,
         Output<'static>,
     >,
 ) -> ! {
@@ -74,7 +75,7 @@ async fn main(spawner: Spawner) {
 
     // Further control pins
     let cs = Output::new(p.PIN_20, Level::High);
-    let w5500_int = Input::new(p.PIN_24, Pull::Up);
+    let w5500_int = Input::new_async(p.PIN_24, Irqs, Pull::Up);
     let w5500_reset = Output::new(p.PIN_25, Level::High);
 
     let mac_addr = [0x02, 0x00, 0x00, 0x00, 0x00, 0x00];
@@ -83,7 +84,7 @@ async fn main(spawner: Spawner) {
     let (device, runner) = embassy_net_wiznet::new(
         mac_addr,
         state,
-        ExclusiveDevice::new(spi, cs, Delay),
+        ExclusiveDevice::new(spi, cs, Delay).unwrap(),
         w5500_int,
         w5500_reset,
     )
@@ -96,7 +97,8 @@ async fn main(spawner: Spawner) {
 
     // Init network stack
     static STACK: StaticCell<StackStorage> = StaticCell::new();
-    let (stack, runner) = embassy_net::Stack::new(STACK.init(StackStorage::new()), seed);
+    static POOL: ConstStaticCell<StaticPool> = ConstStaticCell::new(StaticPool::new());
+    let (stack, runner) = embassy_net::Stack::new(STACK.init(StackStorage::new()), POOL.take(), seed);
 
     // Add the network interface to the stack.
     static DEVICE: StaticCell<Device<'static>> = StaticCell::new();

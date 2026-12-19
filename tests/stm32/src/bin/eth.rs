@@ -5,26 +5,36 @@
 #[path = "../common.rs"]
 mod common;
 use common::*;
-use defmt_rtt as _;
 use embassy_executor::Spawner;
-use embassy_net::StackStorage;
+use embassy_net::{StackStorage, StaticPool};
 use embassy_stm32::eth::{Ethernet, GenericPhy, PacketQueue, Sma};
 use embassy_stm32::peripherals::{ETH, ETH_SMA};
 #[cfg(feature = "stop")]
-use embassy_stm32::rcc::{StopMode, WakeGuard};
+use embassy_stm32::rcc::{PowerMode, WakeGuard};
 use embassy_stm32::rng::Rng;
 use embassy_stm32::{bind_interrupts, eth, peripherals, rng};
-use panic_probe as _;
-use static_cell::StaticCell;
+use static_cell::{ConstStaticCell, StaticCell};
 
 teleprobe_meta::timeout!(120);
 
-#[cfg(not(any(feature = "stm32h563zi", feature = "stm32f767zi", feature = "stm32f207zg")))]
+#[cfg(not(any(
+    feature = "stm32h563zi",
+    feature = "stm32h5f5j-dk",
+    feature = "stm32f767zi",
+    feature = "stm32f207zg",
+    feature = "stm32h723zg"
+)))]
 bind_interrupts!(struct Irqs {
     ETH => eth::InterruptHandler<ETH>;
     HASH_RNG => rng::InterruptHandler<peripherals::RNG>;
 });
-#[cfg(any(feature = "stm32h563zi", feature = "stm32f767zi", feature = "stm32f207zg"))]
+#[cfg(any(
+    feature = "stm32h563zi",
+    feature = "stm32h5f5j-dk",
+    feature = "stm32f767zi",
+    feature = "stm32f207zg",
+    feature = "stm32h723zg"
+))]
 bind_interrupts!(struct Irqs {
     ETH => eth::InterruptHandler<ETH>;
     RNG => rng::InterruptHandler<peripherals::RNG>;
@@ -37,11 +47,7 @@ async fn net_task(mut runner: embassy_net::Runner<'static>) -> ! {
     runner.run().await
 }
 
-#[cfg_attr(
-    feature = "stop",
-    embassy_executor::main(executor = "embassy_stm32::executor::Executor", entry = "cortex_m_rt::entry")
-)]
-#[cfg_attr(not(feature = "stop"), embassy_executor::main)]
+#[embassy_executor::main(executor = "common::Executor", entry = "cortex_m_rt::entry")]
 async fn main(spawner: Spawner) {
     let p = init();
     info!("Hello World!");
@@ -66,6 +72,10 @@ async fn main(spawner: Spawner) {
     let n = 5;
     #[cfg(feature = "stm32h753zi")]
     let n = 6;
+    #[cfg(feature = "stm32h723zg")]
+    let n = 7;
+    #[cfg(feature = "stm32h5f5j-dk")]
+    let n = 8;
 
     let mac_addr = [0x00, n, 0xDE, 0xAD, 0xBE, 0xEF];
 
@@ -77,7 +87,8 @@ async fn main(spawner: Spawner) {
 
     static PACKETS: StaticCell<PacketQueue<PACKET_QUEUE_SIZE, PACKET_QUEUE_SIZE>> = StaticCell::new();
 
-    let device = Ethernet::new(
+    #[cfg(not(feature = "stm32h5f5j-dk"))]
+    let device = unwrap!(Ethernet::new(
         PACKETS.init(PacketQueue::<PACKET_QUEUE_SIZE, PACKET_QUEUE_SIZE>::new()),
         p.ETH,
         p.PA1,
@@ -95,11 +106,35 @@ async fn main(spawner: Spawner) {
         p.PA2,
         p.PC1,
         Irqs,
-    );
+    ));
+    #[cfg(feature = "stm32h5f5j-dk")]
+    let device = unwrap!(Ethernet::new(
+        PACKETS.init(PacketQueue::<PACKET_QUEUE_SIZE, PACKET_QUEUE_SIZE>::new()),
+        p.ETH,
+        p.PA1,
+        p.PD1,
+        p.PC4,
+        p.PE5,
+        p.PB12,
+        p.PG12,
+        p.PB11,
+        mac_addr,
+        p.ETH_SMA,
+        p.PJ6,
+        p.PJ7,
+        Irqs,
+    ));
 
     // Init network stack
     static STACK: StaticCell<StackStorage> = StaticCell::new();
-    let (stack, runner) = embassy_net::Stack::new(STACK.init(StackStorage::new()), seed);
+    // F2 runs out of RAM
+    #[cfg(feature = "stm32f207zg")]
+    const POOL_COUNT: usize = 4;
+    #[cfg(not(feature = "stm32f207zg"))]
+    const POOL_COUNT: usize = 16;
+    // The ethernet DMA needs 8-byte aligned buffers, sized in multiples of 8.
+    static POOL: ConstStaticCell<StaticPool<1520, POOL_COUNT, 8>> = ConstStaticCell::new(StaticPool::new());
+    let (stack, runner) = embassy_net::Stack::new(STACK.init(StackStorage::new()), POOL.take(), seed);
 
     // Add the ethernet interface to the stack.
     static ETH: StaticCell<Device> = StaticCell::new();
@@ -111,7 +146,7 @@ async fn main(spawner: Spawner) {
     //stack.routes().add_default_ipv4_route(Ipv4Addr::new(10, 42, 0, 1), eth.handle()).unwrap();
 
     #[cfg(feature = "stop")]
-    let _guard = WakeGuard::new(StopMode::Stop1);
+    let _guard = WakeGuard::new(PowerMode::Sleep);
 
     // Launch network task
     spawner.spawn(unwrap!(net_task(runner)));

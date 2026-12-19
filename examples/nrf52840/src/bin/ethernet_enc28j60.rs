@@ -4,8 +4,8 @@
 use defmt::*;
 use defmt_rtt as _;
 use embassy_executor::Spawner;
-use embassy_net::StackStorage;
 use embassy_net::tcp::{TcpListener, TcpSocket};
+use embassy_net::{StackStorage, StaticPool};
 use embassy_net_enc28j60::Enc28j60;
 use embassy_nrf::gpio::{Level, Output, OutputDrive};
 use embassy_nrf::mode::Async;
@@ -16,7 +16,7 @@ use embassy_time::Delay;
 use embedded_hal_bus::spi::ExclusiveDevice;
 use embedded_io_async::Write;
 use panic_probe as _;
-use static_cell::StaticCell;
+use static_cell::{ConstStaticCell, StaticCell};
 
 bind_interrupts!(struct Irqs {
     SPIM3 => spim::InterruptHandler<peripherals::SPI3>;
@@ -44,7 +44,7 @@ async fn main(spawner: Spawner) {
     config.frequency = spim::Frequency::M16;
     let spi = spim::Spim::new(p.SPI3, eth_sck, eth_mosi, eth_miso, Irqs, config);
     let cs = Output::new(eth_cs, Level::High, OutputDrive::Standard);
-    let spi = ExclusiveDevice::new(spi, cs, Delay);
+    let spi = ExclusiveDevice::new(spi, cs, Delay).unwrap();
 
     let rst = Output::new(eth_rst, Level::High, OutputDrive::Standard);
     let mac_addr = [2, 3, 4, 5, 6, 7];
@@ -58,7 +58,8 @@ async fn main(spawner: Spawner) {
 
     // Init network stack
     static STACK: StaticCell<StackStorage> = StaticCell::new();
-    let (stack, runner) = embassy_net::Stack::new(STACK.init(StackStorage::new()), seed);
+    static POOL: ConstStaticCell<StaticPool> = ConstStaticCell::new(StaticPool::new());
+    let (stack, runner) = embassy_net::Stack::new(STACK.init(StackStorage::new()), POOL.take(), seed);
 
     // Add the network interface to the stack.
     static DEVICE: StaticCell<

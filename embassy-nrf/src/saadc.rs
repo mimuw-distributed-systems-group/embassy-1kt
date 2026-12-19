@@ -4,10 +4,10 @@
 
 use core::future::poll_fn;
 use core::marker::PhantomData;
+use core::mem::DropGuard;
 use core::sync::atomic::{Ordering, compiler_fence};
 use core::task::Poll;
 
-use embassy_hal_internal::drop::OnDrop;
 use embassy_hal_internal::{Peri, impl_peripheral};
 use embassy_sync::waitqueue::AtomicWaker;
 #[cfg(not(feature = "_nrf54l"))]
@@ -20,10 +20,18 @@ use crate::timer::{Frequency, Instance as TimerInstance, Timer};
 use crate::{interrupt, pac, peripherals};
 
 /// SAADC error
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 #[non_exhaustive]
 pub enum Error {}
+
+impl core::fmt::Display for Error {
+    fn fmt(&self, _f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match *self {}
+    }
+}
+
+impl core::error::Error for Error {}
 
 /// Interrupt handler.
 pub struct InterruptHandler {
@@ -256,7 +264,7 @@ impl<'d, const N: usize> Saadc<'d, N> {
         const { core::assert!(N <= DMA_SIZE, "buffer is too long for the SAADC EasyDMA") }
 
         // In case the future is dropped, stop the task and wait for it to end.
-        let on_drop = OnDrop::new(Self::stop_sampling_immediately);
+        let on_drop = DropGuard::new((), |()| Self::stop_sampling_immediately());
 
         let r = Self::regs();
 
@@ -303,7 +311,7 @@ impl<'d, const N: usize> Saadc<'d, N> {
     ///
     /// A sampler closure is provided that receives the buffer of samples, noting
     /// that the size of this buffer can be less than the original buffer's size.
-    /// A command is return from the closure that indicates whether the sampling
+    /// A command is returned from the closure that indicates whether the sampling
     /// should continue or stop.
     ///
     /// NOTE: The time spent within the callback supplied should not exceed the time
@@ -373,7 +381,7 @@ impl<'d, const N: usize> Saadc<'d, N> {
         F: FnMut(&[[i16; N]]) -> CallbackResult,
     {
         // In case the future is dropped, stop the task and wait for it to end.
-        let on_drop = OnDrop::new(Self::stop_sampling_immediately);
+        let on_drop = DropGuard::new((), |()| Self::stop_sampling_immediately());
 
         let r = Self::regs();
 
@@ -482,7 +490,7 @@ impl<'d> Saadc<'d, 1> {
     ///
     /// A sampler closure is provided that receives the buffer of samples, noting
     /// that the size of this buffer can be less than the original buffer's size.
-    /// A command is return from the closure that indicates whether the sampling
+    /// A command is returned from the closure that indicates whether the sampling
     /// should continue or stop.
     pub async fn run_timer_sampler<S, const N0: usize>(
         &mut self,
@@ -787,7 +795,7 @@ pub(crate) trait SealedInput {
     fn connect(&self) -> vals::PselpConnect;
 }
 
-/// An input that can be used as either or negative end of a ADC differential in the SAADC periperhal.
+/// An input that can be used as either or negative end of a ADC differential in the SAADC peripheral.
 #[allow(private_bounds)]
 pub trait Input: SealedInput + Sized {
     /// Convert this SAADC input to a type-erased `AnyInput`.

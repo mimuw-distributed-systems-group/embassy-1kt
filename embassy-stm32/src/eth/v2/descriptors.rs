@@ -93,10 +93,15 @@ impl TDes {
     ///
     /// FD: Contains first buffer of packet
     /// LD: Contains last buffer of packet
-    /// CIC_FULL: let the MAC compute and insert the IP/TCP/UDP checksums.
+    /// CIC_FULL: let the MAC compute and insert the IP/TCP/UDP checksums, when
+    /// [`TX_CHECKSUM_OFFLOAD`](super::TX_CHECKSUM_OFFLOAD) allows it.
     pub(crate) fn set_owned(&mut self) {
-        self.tdes3
-            .set(EMAC_DES3_FD | EMAC_DES3_LD | EMAC_DES3_OWN | EMAC_TDES3_CIC_FULL);
+        let cic = if super::TX_CHECKSUM_OFFLOAD {
+            EMAC_TDES3_CIC_FULL
+        } else {
+            0
+        };
+        self.tdes3.set(EMAC_DES3_FD | EMAC_DES3_LD | EMAC_DES3_OWN | cic);
     }
 
     #[cfg(feature = "ptp")]
@@ -139,6 +144,9 @@ impl RDesInfo {
         // and the TCP/UDP payload checksums. xarxa is told not to re-verify
         // these (see the driver `capabilities`), so a frame the MAC flagged as
         // bad must be dropped here.
+        if self.rdes3 & EMAC_RDES3_RS1V == 0 {
+            return true;
+        }
 
         let pt = self.rdes1 & EMAC_RDES1_PT;
         let tcp_or_udp = pt == EMAC_RDES1_PT_TCP || pt == EMAC_RDES1_PT_UDP;
@@ -184,10 +192,19 @@ impl RDes {
     }
 
     pub(crate) fn info(&self) -> RDesInfo {
+        let rdes3 = self.rdes3.get();
+        if rdes3 & EMAC_DES3_OWN != 0 {
+            return RDesInfo {
+                rdes0: 0,
+                rdes1: 0,
+                rdes3,
+            };
+        }
+        fence(Ordering::Acquire);
         RDesInfo {
             rdes0: self.rdes0.get(),
             rdes1: self.rdes1.get(),
-            rdes3: self.rdes3.get(),
+            rdes3,
         }
     }
 

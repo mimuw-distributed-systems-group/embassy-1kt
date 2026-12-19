@@ -8,10 +8,10 @@
 use defmt::*;
 use defmt_rtt as _;
 use embassy_executor::Spawner;
-use embassy_mspm0::adc::{self, Adc, AdcChannel, Conversion};
-use embassy_mspm0::{Config, bind_interrupts, peripherals};
+use embassy_msp::adc::{self, Adc, AdcChannel, Conversion};
+use embassy_msp::{Config, bind_interrupts, peripherals};
 use embassy_time::Timer;
-use panic_halt as _;
+use panic_probe as _;
 
 bind_interrupts!(struct Irqs {
     ADC0 => adc::InterruptHandler<peripherals::ADC0>;
@@ -20,7 +20,7 @@ bind_interrupts!(struct Irqs {
 #[embassy_executor::main]
 async fn main(_spawner: Spawner) -> ! {
     info!("Hello world!");
-    let mut p = embassy_mspm0::init(Config::default());
+    let mut p = embassy_msp::init(Config::default());
 
     let mut adc = Adc::new_async(p.ADC0, Irqs, Default::default());
     let mut thermistor_pin = p.PB24.reborrow_adc();

@@ -10,9 +10,9 @@ use embassy_sync::channel::Channel;
 use embassy_sync::waitqueue::AtomicWaker;
 
 use crate::can::fd::peripheral::Registers;
-use crate::gpio::{AfType, OutputType, Pull, SealedPin as _, Speed};
+use crate::gpio::{AfType, OutputType, PinNumber, Pull, Speed};
 use crate::interrupt::typelevel::Interrupt;
-use crate::rcc::{self, RccInfo, RccPeripheral, SealedRccPeripheral, WakeGuard};
+use crate::rcc::{self, PowerMode, RccInfo, RccPeripheral, SealedRccPeripheral, WakeGuard};
 use crate::{Peri, interrupt, peripherals};
 
 pub(crate) mod fd;
@@ -155,9 +155,9 @@ fn calc_ns_per_timer_tick(
         (TimestampSource::None, _) | (TimestampSource::FromTIM3, _) => 0,
         // Use timestamp from Rx FIFO to adjust timestamp reported to user
         (_, crate::can::fd::config::FrameTransmissionConfig::ClassicCanOnly) => {
-            let prescale: u64 = ({ info.regs.regs.nbtp().read().nbrp() } + 1) as u64
-                * ({ info.regs.regs.tscc().read().tcp() } + 1) as u64;
-            1_000_000_000_u64 / (freq.0 as u64 * prescale)
+            let prescale: u32 = ({ info.regs.regs.nbtp().read().nbrp() } as u32 + 1)
+                * ({ info.regs.regs.tscc().read().tcp() } as u32 + 1);
+            (1_000_000_000u32 / freq.0 / prescale) as u64
         }
         // For VBR this is too hard because the FDCAN timer switches clock rate you need to configure to use
         // timer3 instead which is too hard to do from this module.
@@ -186,16 +186,19 @@ impl<'d> CanConfigurator<'d> {
         + interrupt::typelevel::Binding<T::IT1Interrupt, IT1InterruptHandler<T>>
         + 'd,
     ) -> CanConfigurator<'d> {
-        set_as_af!(rx, AfType::input(Pull::None));
-        set_as_af!(tx, AfType::output(OutputType::PushPull, Speed::VeryHigh));
+        let rx = set_as_af!(rx, AfType::input(Pull::None));
+        let tx = set_as_af!(tx, AfType::output(OutputType::PushPull, Speed::VeryHigh));
 
         rcc::enable_and_reset::<T>();
 
         let info = T::info();
         T::info().state.lock(|s| {
-            s.borrow_mut().tx_pin_port = Some(tx.pin_port());
-            s.borrow_mut().rx_pin_port = Some(rx.pin_port());
+            s.borrow_mut().tx_pin = Some(tx.pin);
+            s.borrow_mut().rx_pin = Some(rx.pin);
         });
+        // Deconfigured in `adjust_reference_counter` when the last sender/receiver is dropped.
+        rx.persist();
+        tx.persist();
 
         let mut config = crate::can::fd::config::FdCanConfig::default();
         config.timestamp_source = TimestampSource::Prescaler(TimestampPrescaler::_1);
@@ -233,7 +236,12 @@ impl<'d> CanConfigurator<'d> {
 
     /// Configures the bit timings calculated from supplied bitrate.
     pub fn set_bitrate(&mut self, bitrate: u32) {
-        let bit_timing = unwrap!(util::calc_can_timings(self.properties.kernel_input_clock(), bitrate));
+        // NBRP holds prescalers 1 to 512
+        let bit_timing = unwrap!(util::calc_can_timings_with_max_prescaler(
+            self.properties.kernel_input_clock(),
+            bitrate,
+            512
+        ));
 
         let nbtr = crate::can::fd::config::NominalBitTiming {
             sync_jump_width: bit_timing.sync_jump_width,
@@ -246,11 +254,22 @@ impl<'d> CanConfigurator<'d> {
 
     /// Configures the bit timings for VBR data calculated from supplied bitrate. This also sets config to allow can FD and VBR
     pub fn set_fd_data_bitrate(&mut self, bitrate: u32, transceiver_delay_compensation: bool) {
-        let bit_timing = unwrap!(util::calc_can_timings(self.properties.kernel_input_clock(), bitrate));
+        // DBRP holds prescalers 1 to 32
+        let bit_timing = unwrap!(util::calc_can_timings_with_max_prescaler(
+            self.properties.kernel_input_clock(),
+            bitrate,
+            32
+        ));
         // Note, used existing calculation for normal(non-VBR) bitrate, appears to work for 250k/1M
         let tdc_offset = if transceiver_delay_compensation {
-            // sets at the end of tseg1
-            (1 + u8::from(bit_timing.seg1)) * u16::from(bit_timing.prescaler) as u8
+            // The secondary sample point sits at the end of tseg1, and TDCO
+            // carries seven bits of minimum time quanta.
+            let offset = (1 + u32::from(u8::from(bit_timing.seg1))) * u32::from(u16::from(bit_timing.prescaler));
+            assert!(
+                offset <= 0x7F,
+                "transceiver delay compensation needs a data bitrate whose sample point fits TDCO"
+            );
+            offset as u8
         } else {
             0
         };
@@ -285,7 +304,7 @@ impl<'d> CanConfigurator<'d> {
             _marker: PhantomData,
             config: self.config,
             _mode: mode,
-            _wake_guard: self.info.rcc_info.wake_guard(),
+            _wake_guard: WakeGuard::new(PowerMode::Sleep),
             properties: Properties::new(&self.info),
             info: InfoRef::new(&self.info),
         }
@@ -330,10 +349,9 @@ impl<'d> Can<'d> {
                 s.borrow_mut().tx_mode.register(cx.waker());
             });
 
-            if idx > 3 {
+            if idx >= crate::can::fd::message_ram::TX_FIFO_MAX as usize {
                 panic!("Bad mailbox");
             }
-            let idx = 1 << idx;
             if !self.info.regs.regs.txbrp().read().trp(idx) {
                 return Poll::Ready(());
             }
@@ -464,13 +482,13 @@ impl<'d> Can<'d> {
                 _marker: PhantomData,
                 config: self.config,
                 _mode: self._mode,
-                _wake_guard: self.info.rcc_info.wake_guard(),
+                _wake_guard: WakeGuard::new(PowerMode::Sleep),
                 info: TxInfoRef::new(&self.info),
             },
             CanRx {
                 _marker: PhantomData,
                 _mode: self._mode,
-                _wake_guard: self.info.rcc_info.wake_guard(),
+                _wake_guard: WakeGuard::new(PowerMode::Sleep),
                 info: RxInfoRef::new(&self.info),
             },
             Properties {
@@ -484,7 +502,7 @@ impl<'d> Can<'d> {
             _marker: PhantomData,
             config: tx.config,
             _mode: rx._mode,
-            _wake_guard: tx.info.rcc_info.wake_guard(),
+            _wake_guard: WakeGuard::new(PowerMode::Sleep),
             properties: Properties::new(&tx.info),
             info: InfoRef::new(&tx.info),
         }
@@ -547,7 +565,7 @@ impl<'c, 'd, const TX_BUF_SIZE: usize, const RX_BUF_SIZE: usize> BufferedCan<'d,
         BufferedCan {
             _marker: PhantomData,
             _mode,
-            _wake_guard: info.rcc_info.wake_guard(),
+            _wake_guard: WakeGuard::new(PowerMode::Sleep),
             tx_buf,
             rx_buf,
             properties: Properties::new(info),
@@ -661,7 +679,7 @@ impl<'c, 'd, const TX_BUF_SIZE: usize, const RX_BUF_SIZE: usize> BufferedCanFd<'
         BufferedCanFd {
             _marker: PhantomData,
             _mode,
-            _wake_guard: info.rcc_info.wake_guard(),
+            _wake_guard: WakeGuard::new(PowerMode::Sleep),
             tx_buf,
             rx_buf,
             properties: Properties::new(info),
@@ -917,20 +935,23 @@ impl RxMode {
                 }
             }
             RxMode::FdBuffered(buf) => {
-                T::registers().regs.ir().write(|w| w.set_rfn(fifonr, true));
+                let regs = T::registers();
+                regs.regs.ir().write(|w| w.set_rfn(fifonr, true));
                 loop {
-                    match self.try_read_fd::<T>(ns_per_timer_tick) {
-                        Some(Ok(envelope)) => {
-                            let _ = buf.rx_sender.try_send(Ok(envelope));
-                        }
-                        Some(Err(err)) => {
+                    let mut frame = FdFrame::empty();
+                    let Some(ts) = regs
+                        .read_fd_into(0, &mut frame)
+                        .or_else(|| regs.read_fd_into(1, &mut frame))
+                    else {
+                        if let Some(err) = regs.curr_error() {
                             // bus error states can persist; emit once and return to avoid
                             // spinning forever in interrupt context when no frames are available
                             let _ = buf.rx_sender.try_send(Err(err));
-                            break;
                         }
-                        None => break,
-                    }
+                        break;
+                    };
+                    let ts = regs.calc_timestamp(ns_per_timer_tick, ts);
+                    let _ = buf.rx_sender.try_send(Ok(FdEnvelope { ts, frame }));
                 }
             }
         }
@@ -944,18 +965,6 @@ impl RxMode {
         } else if let Some((frame, ts)) = T::registers().read(1) {
             let ts = T::registers().calc_timestamp(ns_per_timer_tick, ts);
             Some(Ok(Envelope { ts, frame }))
-        } else {
-            T::registers().curr_error().map(Err)
-        }
-    }
-
-    fn try_read_fd<T: Instance>(&self, ns_per_timer_tick: u64) -> Option<Result<FdEnvelope, BusError>> {
-        if let Some((frame, ts)) = T::registers().read(0) {
-            let ts = T::registers().calc_timestamp(ns_per_timer_tick, ts);
-            Some(Ok(FdEnvelope { ts, frame }))
-        } else if let Some((frame, ts)) = T::registers().read(1) {
-            let ts = T::registers().calc_timestamp(ns_per_timer_tick, ts);
-            Some(Ok(FdEnvelope { ts, frame }))
         } else {
             T::registers().curr_error().map(Err)
         }
@@ -1142,8 +1151,8 @@ struct State {
     pub ns_per_timer_tick: u64,
     receiver_instance_count: usize,
     sender_instance_count: usize,
-    tx_pin_port: Option<u8>,
-    rx_pin_port: Option<u8>,
+    tx_pin: Option<PinNumber>,
+    rx_pin: Option<PinNumber>,
     automatic_bus_off_recovery: Option<bool>, // controlled by CanConfigurator::start()
     pub err_waker: AtomicWaker,
 }
@@ -1157,8 +1166,8 @@ impl State {
             err_waker: AtomicWaker::new(),
             receiver_instance_count: 0,
             sender_instance_count: 0,
-            tx_pin_port: None,
-            rx_pin_port: None,
+            tx_pin: None,
+            rx_pin: None,
             automatic_bus_off_recovery: None,
         }
     }
@@ -1200,14 +1209,10 @@ impl Info {
                 }
             }
             if mut_state.sender_instance_count == 0 && mut_state.receiver_instance_count == 0 {
-                unsafe {
-                    let tx_pin = crate::gpio::AnyPin::steal(mut_state.tx_pin_port.unwrap());
-                    tx_pin.set_as_disconnected();
-                    let rx_pin = crate::gpio::AnyPin::steal(mut_state.rx_pin_port.unwrap());
-                    rx_pin.set_as_disconnected();
-                    self.interrupt0.disable();
-                    self.rcc_info.disable();
-                }
+                mut_state.tx_pin.unwrap().set_as_disconnected();
+                mut_state.rx_pin.unwrap().set_as_disconnected();
+                self.interrupt0.disable();
+                self.rcc_info.disable();
             }
         });
     }

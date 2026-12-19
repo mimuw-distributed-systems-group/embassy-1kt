@@ -41,6 +41,7 @@ async fn main(spawner: Spawner) {
             source: PllSource::Hsi,
             prediv: PllPreDiv::Div4,
             mul: PllMul::Mul50,
+            fracn: None,
             divp: Some(PllDiv::Div2),
             divq: Some(PllDiv::Div8),
             divr: None,
@@ -74,7 +75,7 @@ async fn main(spawner: Spawner) {
 
     let fw = aligned_bytes!("../../../../cyw43-firmware/4373A0.bin");
     let clm = aligned_bytes!("../../../../cyw43-firmware/4373A0_clm.bin");
-    let nvram = aligned_bytes!("../../../../cyw43-firmware/nvram_murata_2bc.bin");
+    let nvram = cyw43::nvram_bytes!("../../../../cyw43-firmware/nvram_murata_2bc.txt");
     info!(
         "CYW43 debug pair: module=MURATA-2BC chip=CYW4373 fw=4373A0.bin({} B) clm=4373A0_clm.bin({} B) nvram=nvram_murata_2bc.bin({} B)",
         fw.len(),
@@ -134,7 +135,7 @@ async fn main(spawner: Spawner) {
     spawner.spawn(unwrap!(cyw43_task(runner)));
 
     info!("init control");
-    control.init(clm).await;
+    control.init(clm, cyw43::Config::default()).await;
 
     control
         .set_power_management(cyw43::PowerManagementMode::PowerSave)

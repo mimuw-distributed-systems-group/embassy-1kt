@@ -1,10 +1,11 @@
 //! Generates the vector tables in `$OUT_DIR/vectors.rs` and the byte blobs
 //! they point into, one per suite, `$OUT_DIR/blob<n>.bin`.
 //!
-//! Two sources: a Wycheproof checkout (cloned at a pinned commit), and vectors computed here
+//! Two sources: a Wycheproof checkout (fetched at a pinned commit), and vectors computed here
 //! with the RustCrypto crates for the algorithms Wycheproof has no file for:
 //!
 //! - plain digests
+//! - SHAKE128/SHAKE256 extendable output
 //! - AES-ECB
 //! - AES-CTR
 //! - ChaCha
@@ -21,6 +22,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::{env, fs};
 
+use crypto_bigint::{BoxedUint, ConcatenatingMul, Resize};
 use serde_json::Value;
 
 // =============================================================================
@@ -130,8 +132,8 @@ struct Wycheproof {
 impl Wycheproof {
     /// The `testvectors_v1` directory of a checkout at [`WYCHEPROOF_COMMIT`].
     ///
-    /// Cloned into `OUT_DIR` on first use. Set `WYCHEPROOF_DIR` to the root of
-    /// an existing checkout to build offline.
+    /// Shallow-cloned into `OUT_DIR` on first use. Set `WYCHEPROOF_DIR` to the
+    /// root of an existing checkout to build offline.
     fn checkout(out_dir: &Path) -> Self {
         println!("cargo:rerun-if-env-changed=WYCHEPROOF_DIR");
         let root = match env::var_os("WYCHEPROOF_DIR") {
@@ -142,17 +144,7 @@ impl Wycheproof {
                 if fs::read_to_string(&stamp).ok().as_deref() != Some(WYCHEPROOF_COMMIT) {
                     let _ = fs::remove_dir_all(&root);
                     fs::create_dir_all(&root).unwrap();
-                    let git = |args: &[&str]| {
-                        let status = std::process::Command::new("git")
-                            .current_dir(&root)
-                            .args(args)
-                            .status()
-                            .expect("failed to run git; set WYCHEPROOF_DIR to a checkout of C2SP/wycheproof");
-                        assert!(status.success(), "git {} failed", args.join(" "));
-                    };
-                    git(&["init", "-q"]);
-                    git(&["fetch", "-q", "--depth=1", WYCHEPROOF_URL, WYCHEPROOF_COMMIT]);
-                    git(&["checkout", "-q", "FETCH_HEAD"]);
+                    git_clone(&root);
                     fs::write(&stamp, WYCHEPROOF_COMMIT).unwrap();
                 }
                 root
@@ -165,7 +157,9 @@ impl Wycheproof {
 
     fn load(&self, name: &str) -> Value {
         let path = self.dir.join(format!("{name}_test.json"));
-        serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap()
+        let text = fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("cannot read the vectors of {name} from {}: {e}", path.display()));
+        serde_json::from_str(&text).unwrap_or_else(|e| panic!("cannot parse {}: {e}", path.display()))
     }
 
     /// Every (group, test) pair of the file.
@@ -181,8 +175,32 @@ impl Wycheproof {
     }
 }
 
+/// A shallow clone of [`WYCHEPROOF_COMMIT`].
+fn git_clone(root: &Path) {
+    let git = |args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .current_dir(root)
+            .args(args)
+            .status()
+            .expect("failed to run git; set WYCHEPROOF_DIR to a checkout of C2SP/wycheproof");
+        assert!(status.success(), "git {} failed", args.join(" "));
+    };
+    git(&["init", "-q"]);
+    git(&["fetch", "-q", "--depth=1", WYCHEPROOF_URL, WYCHEPROOF_COMMIT]);
+    git(&["checkout", "-q", "FETCH_HEAD"]);
+}
+
 fn field(v: &Value, name: &str) -> Vec<u8> {
     hex(v[name].as_str().unwrap_or_else(|| panic!("missing field {name}")))
+}
+
+/// A byte string field that a test may not carry at all: the invalid cases of
+/// a file often drop the fields they got wrong, or leave them empty.
+fn opt_field(v: &Value, name: &str) -> Vec<u8> {
+    match v[name].as_str() {
+        Some(s) => hex(s),
+        None => Vec::new(),
+    }
 }
 
 fn tc_id(t: &Value) -> u64 {
@@ -355,6 +373,66 @@ fn eddsa(out: &mut Out, w: &Wycheproof, file: &str, suite: &str) {
     out.suite(suite, "Eddsa", cases);
 }
 
+/// ML-KEM-768 key generation from a seed (Wycheproof `mlkem_768_keygen_seed_test`).
+fn kem_keygen(out: &mut Out, w: &Wycheproof) {
+    let cases: Vec<String> = w
+        .tests("mlkem_768_keygen_seed")
+        .iter()
+        .map(|(_, t)| {
+            let mut f = |n| out.bytes(&field(t, n));
+            let (seed, ek, dk) = (f("seed"), f("ek"), f("dk"));
+            format!(
+                "KemKeyGen {{ tc_id: {}, seed: {seed}, ek: {ek}, dk: {dk}, result: {} }}",
+                tc_id(t),
+                expected(t["result"].as_str().unwrap())
+            )
+        })
+        .collect();
+    out.suite("mlkem_768_keygen", "KemKeyGen", cases);
+}
+
+/// ML-KEM-768 encapsulation (Wycheproof `mlkem_768_encaps_test`): `c` and `K`
+/// are absent when `ek` must be rejected, and `ek` itself has the wrong length
+/// in some of those cases.
+fn kem_encaps(out: &mut Out, w: &Wycheproof) {
+    let cases: Vec<String> = w
+        .tests("mlkem_768_encaps")
+        .iter()
+        .map(|(_, t)| {
+            let mut f = |n| out.bytes(&opt_field(t, n));
+            let (m, ek, c, k) = (f("m"), f("ek"), f("c"), f("K"));
+            format!(
+                "KemEncaps {{ tc_id: {}, m: {m}, ek: {ek}, c: {c}, k: {k}, result: {} }}",
+                tc_id(t),
+                expected(t["result"].as_str().unwrap())
+            )
+        })
+        .collect();
+    out.suite("mlkem_768_encaps", "KemEncaps", cases);
+}
+
+/// ML-KEM-768 decapsulation (Wycheproof `mlkem_768_test` and
+/// `mlkem_768_semi_expanded_decaps_test`): the key is derived from `seed` in
+/// one file and given expanded as `dk` in the other, so one of the two fields
+/// is empty in every case. Malformed seeds, keys and ciphertexts must be
+/// rejected.
+fn kem_decaps(out: &mut Out, w: &Wycheproof, file: &str, suite: &str) {
+    let cases: Vec<String> = w
+        .tests(file)
+        .iter()
+        .map(|(_, t)| {
+            let mut f = |n| out.bytes(&opt_field(t, n));
+            let (seed, dk, ek, c, k) = (f("seed"), f("dk"), f("ek"), f("c"), f("K"));
+            format!(
+                "KemDecaps {{ tc_id: {}, seed: {seed}, dk: {dk}, ek: {ek}, c: {c}, k: {k}, result: {} }}",
+                tc_id(t),
+                expected(t["result"].as_str().unwrap())
+            )
+        })
+        .collect();
+    out.suite(suite, "KemDecaps", cases);
+}
+
 // =============================================================================
 // Generated vectors
 // =============================================================================
@@ -411,6 +489,34 @@ fn digests(out: &mut Out, msg: &[u8]) {
     suite!("sha512", sha2::Sha512);
     suite!("sha512_224", sha2::Sha512_224);
     suite!("sha512_256", sha2::Sha512_256);
+    suite!("sha3_224", sha3::Sha3_224);
+    suite!("sha3_256", sha3::Sha3_256);
+    suite!("sha3_384", sha3::Sha3_384);
+    suite!("sha3_512", sha3::Sha3_512);
+}
+
+/// SHAKE128 and SHAKE256: the output of each prefix of the message, squeezed
+/// to 256 bytes so that it crosses the sponge rate of both (168 and 136).
+fn shake(out: &mut Out, msg: &[u8]) {
+    use sha3::digest::{ExtendableOutput, Update};
+    const OUT_LEN: usize = 256;
+    macro_rules! suite {
+        ($name:literal, $ty:ty) => {{
+            let cases: Vec<String> = DIGEST_LENS
+                .iter()
+                .map(|&len| {
+                    let mut x = <$ty>::default();
+                    x.update(&msg[..len]);
+                    let mut buf = vec![0u8; OUT_LEN];
+                    x.finalize_xof_into(&mut buf);
+                    format!("Digest {{ len: {len}, digest: {} }}", out.bytes(&buf))
+                })
+                .collect();
+            out.suite($name, "Digest", cases);
+        }};
+    }
+    suite!("shake128", sha3::Shake128);
+    suite!("shake256", sha3::Shake256);
 }
 
 fn aes_ecb_ctr(out: &mut Out, msg: &[u8]) {
@@ -762,10 +868,127 @@ fn ccm_long_aad(out: &mut Out, key_len: usize, msg: &[u8]) -> Vec<String> {
         .collect()
 }
 
+/// An unsigned integer of any size, for the reference computations below.
+///
+/// crypto-bigint's `BoxedUint` has a fixed precision per value and wants operands
+/// of matching precision, so every operation resizes its inputs as needed and
+/// trims its result to the limbs it uses.
+#[derive(Clone, Debug)]
+struct BigUint(BoxedUint);
+
+impl BigUint {
+    fn new(x: BoxedUint) -> Self {
+        let bits = x.bit_width_vartime().max(1);
+        Self(x.resize(bits))
+    }
+
+    fn from_bytes_be(bytes: &[u8]) -> Self {
+        Self::new(BoxedUint::from_be_slice_vartime(bytes))
+    }
+
+    fn to_bytes_be(&self) -> Vec<u8> {
+        self.0.to_be_bytes_trimmed_vartime().into()
+    }
+
+    fn bits(&self) -> usize {
+        self.0.bit_width_vartime() as usize
+    }
+
+    fn bit(&self, i: usize) -> bool {
+        self.0.bit_vartime(i as u32)
+    }
+
+    /// Both operands, at the same precision.
+    fn pair(&self, other: &Self) -> (BoxedUint, BoxedUint) {
+        let bits = self.0.bits_precision().max(other.0.bits_precision());
+        ((&self.0).resize(bits), (&other.0).resize(bits))
+    }
+
+    /// `self^e mod m`, for an odd `m`.
+    fn modpow(&self, e: &Self, m: &Self) -> Self {
+        let base = (self % m).0.resize(m.0.bits_precision());
+        Self::new(base.pow_mod(&e.0, &m.0.to_odd().unwrap()))
+    }
+
+    /// `self⁻¹ mod m`, for an odd `m`.
+    fn mod_inverse(&self, m: &Self) -> Self {
+        let x = (self % m).0.resize(m.0.bits_precision());
+        Self::new(x.invert_odd_mod_vartime(&m.0.to_odd().unwrap()).unwrap())
+    }
+}
+
+impl From<u8> for BigUint {
+    fn from(x: u8) -> Self {
+        Self::new(BoxedUint::from(x))
+    }
+}
+
+impl Default for BigUint {
+    fn default() -> Self {
+        Self::from(0)
+    }
+}
+
+impl PartialEq for BigUint {
+    fn eq(&self, other: &Self) -> bool {
+        let (a, b) = self.pair(other);
+        a == b
+    }
+}
+
+impl std::ops::Shr<usize> for BigUint {
+    type Output = Self;
+    fn shr(self, n: usize) -> Self {
+        Self::new(self.0.wrapping_shr_vartime(n as u32))
+    }
+}
+
+/// `impl $trait` for every combination of owned and borrowed operands.
+macro_rules! big_uint_op {
+    ($trait:ident, $method:ident, |$a:ident, $b:ident| $body:expr) => {
+        impl std::ops::$trait<&BigUint> for &BigUint {
+            type Output = BigUint;
+            fn $method(self, rhs: &BigUint) -> BigUint {
+                let ($a, $b) = (self, rhs);
+                $body
+            }
+        }
+        impl std::ops::$trait<BigUint> for &BigUint {
+            type Output = BigUint;
+            fn $method(self, rhs: BigUint) -> BigUint {
+                self.$method(&rhs)
+            }
+        }
+        impl std::ops::$trait<&BigUint> for BigUint {
+            type Output = BigUint;
+            fn $method(self, rhs: &BigUint) -> BigUint {
+                (&self).$method(rhs)
+            }
+        }
+        impl std::ops::$trait<BigUint> for BigUint {
+            type Output = BigUint;
+            fn $method(self, rhs: BigUint) -> BigUint {
+                (&self).$method(&rhs)
+            }
+        }
+    };
+}
+
+big_uint_op!(Add, add, |a, b| BigUint::new(a.0.concatenating_add(&b.0)));
+big_uint_op!(Mul, mul, |a, b| BigUint::new(a.0.concatenating_mul(&b.0)));
+big_uint_op!(Rem, rem, |a, b| BigUint::new(
+    a.0.rem_vartime(b.0.as_nz_vartime().expect("division by zero"))
+));
+big_uint_op!(Sub, sub, |a, b| {
+    let (a, b) = a.pair(b);
+    let (r, borrow) = a.underflowing_sub(&b);
+    assert!(!borrow.to_bool(), "subtraction underflow");
+    BigUint::new(r)
+});
+
 /// Raw RSA under the private keys of the Wycheproof PKCS#1 files, one suite per
 /// key size.
 fn rsa(out: &mut Out, w: &Wycheproof) {
-    use num_bigint_dig::BigUint;
     for bits in [2048usize, 3072, 4096] {
         let file = w.load(&format!("rsa_pkcs1_{bits}"));
         let key = &file["testGroups"][0]["privateKey"];
@@ -813,20 +1036,19 @@ fn rsa(out: &mut Out, w: &Wycheproof) {
 /// (slow, non-constant-time) arithmetic: it computes reference values only.
 struct Weierstrass {
     name: &'static str,
-    p: num_bigint_dig::BigUint,
-    a: num_bigint_dig::BigUint,
-    b: num_bigint_dig::BigUint,
-    g: (num_bigint_dig::BigUint, num_bigint_dig::BigUint),
-    n: num_bigint_dig::BigUint,
+    p: BigUint,
+    a: BigUint,
+    b: BigUint,
+    g: (BigUint, BigUint),
+    n: BigUint,
     /// Size of a coordinate or scalar, in bytes.
     size: usize,
 }
 
-type Affine = Option<(num_bigint_dig::BigUint, num_bigint_dig::BigUint)>;
+type Affine = Option<(BigUint, BigUint)>;
 
 impl Weierstrass {
     fn new(name: &'static str, p: &str, a: &str, b: &str, gx: &str, gy: &str, n: &str) -> Self {
-        use num_bigint_dig::BigUint;
         let int = |s: &str| BigUint::from_bytes_be(&hex(s));
         let c = Self {
             name,
@@ -846,9 +1068,8 @@ impl Weierstrass {
         c
     }
 
-    fn inv(x: &num_bigint_dig::BigUint, m: &num_bigint_dig::BigUint) -> num_bigint_dig::BigUint {
-        use num_bigint_dig::ModInverse;
-        x.clone().mod_inverse(m).unwrap().to_biguint().unwrap()
+    fn inv(x: &BigUint, m: &BigUint) -> BigUint {
+        x.mod_inverse(m)
     }
 
     fn add(&self, p: &Affine, q: &Affine) -> Affine {
@@ -857,11 +1078,11 @@ impl Weierstrass {
         };
         let m = &self.p;
         let lambda = if x1 == x2 {
-            if (y1 + y2) % m == num_bigint_dig::BigUint::default() {
+            if (y1 + y2) % m == BigUint::default() {
                 return None;
             }
-            let num = (num_bigint_dig::BigUint::from(3u8) * x1 * x1 + &self.a) % m;
-            let den = Self::inv(&((num_bigint_dig::BigUint::from(2u8) * y1) % m), m);
+            let num = (BigUint::from(3u8) * x1 * x1 + &self.a) % m;
+            let den = Self::inv(&((BigUint::from(2u8) * y1) % m), m);
             (num * den) % m
         } else {
             let num = (y2 + m - y1) % m;
@@ -873,12 +1094,11 @@ impl Weierstrass {
         Some((x3, y3))
     }
 
-    fn mul(&self, k: &num_bigint_dig::BigUint, p: &Affine) -> Affine {
+    fn mul(&self, k: &BigUint, p: &Affine) -> Affine {
         let mut r: Affine = None;
         let mut q = p.clone();
-        let bits = k.to_radix_le(2);
-        for &bit in &bits {
-            if bit == 1 {
+        for i in 0..k.bits() {
+            if k.bit(i) {
                 r = self.add(&r, &q);
             }
             q = self.add(&q, &q);
@@ -886,7 +1106,7 @@ impl Weierstrass {
         r
     }
 
-    fn scalar_bytes(&self, s: &num_bigint_dig::BigUint) -> Vec<u8> {
+    fn scalar_bytes(&self, s: &BigUint) -> Vec<u8> {
         let b = s.to_bytes_be();
         let mut v = vec![0u8; self.size - b.len()];
         v.extend_from_slice(&b);
@@ -903,14 +1123,13 @@ impl Weierstrass {
     }
 
     /// A scalar in `1..n` from `seed`.
-    fn scalar(&self, seed: u8) -> num_bigint_dig::BigUint {
-        use num_bigint_dig::BigUint;
+    fn scalar(&self, seed: u8) -> BigUint {
         BigUint::from_bytes_be(&pattern(seed, self.size)) % (&self.n - BigUint::from(1u8)) + BigUint::from(1u8)
     }
 
     /// The leftmost `bits(n)` bits of `digest`, as an integer (FIPS 186-4).
-    fn truncate(&self, digest: &[u8]) -> num_bigint_dig::BigUint {
-        let z = num_bigint_dig::BigUint::from_bytes_be(digest);
+    fn truncate(&self, digest: &[u8]) -> BigUint {
+        let z = BigUint::from_bytes_be(digest);
         let extra = (digest.len() * 8).saturating_sub(self.n.bits());
         z >> extra
     }
@@ -920,7 +1139,6 @@ impl Weierstrass {
 /// shared point, and a signature with a fixed nonce over digests of
 /// various lengths.
 fn ec_kat(out: &mut Out, msg: &[u8]) {
-    use num_bigint_dig::BigUint;
     use sha2::Digest;
 
     let curves = [
@@ -1199,6 +1417,7 @@ fn main() {
     .unwrap();
 
     digests(&mut out, &msg);
+    shake(&mut out, &msg);
     for (file, suite) in [
         ("hmac_sha1", "hmac_sha1"),
         ("hmac_sha224", "hmac_sha224"),
@@ -1207,6 +1426,10 @@ fn main() {
         ("hmac_sha512", "hmac_sha512"),
         ("hmac_sha512_224", "hmac_sha512_224"),
         ("hmac_sha512_256", "hmac_sha512_256"),
+        ("hmac_sha3_224", "hmac_sha3_224"),
+        ("hmac_sha3_256", "hmac_sha3_256"),
+        ("hmac_sha3_384", "hmac_sha3_384"),
+        ("hmac_sha3_512", "hmac_sha3_512"),
     ] {
         mac(&mut out, &w, file, suite, |_| true);
     }
@@ -1258,6 +1481,16 @@ fn main() {
     x25519_keygen(&mut out);
     eddsa(&mut out, &w, "ed25519", "ed25519");
     ed25519_sign(&mut out, &msg);
+
+    kem_keygen(&mut out, &w);
+    kem_encaps(&mut out, &w);
+    kem_decaps(&mut out, &w, "mlkem_768", "mlkem_768_decaps");
+    kem_decaps(
+        &mut out,
+        &w,
+        "mlkem_768_semi_expanded_decaps",
+        "mlkem_768_decaps_expanded",
+    );
 
     let mut src = String::new();
     writeln!(

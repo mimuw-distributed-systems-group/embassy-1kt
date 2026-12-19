@@ -49,11 +49,7 @@ bind_interrupts!(struct Irqs {
     DMA2_CHANNEL2 => embassy_stm32::dma::InterruptHandler<embassy_stm32::peripherals::DMA2_CH2>;
 });
 
-#[cfg_attr(
-    feature = "stop",
-    embassy_executor::main(executor = "embassy_stm32::executor::Executor", entry = "cortex_m_rt::entry")
-)]
-#[cfg_attr(not(feature = "stop"), embassy_executor::main)]
+#[embassy_executor::main(executor = "common::Executor", entry = "cortex_m_rt::entry")]
 async fn main(_spawner: Spawner) {
     let mut p = init();
     info!("Hello World!");
@@ -804,7 +800,7 @@ mod connectivity_line {
         {
             // no remap RMII
             afio_registers_set_remap();
-            Ethernet::new(
+            let _ = Ethernet::new(
                 &mut PacketQueue::<1, 1>::new(),
                 p.ETH.reborrow(),
                 p.PA1.reborrow(),
@@ -825,7 +821,7 @@ mod connectivity_line {
         {
             // no remap MII
             afio_registers_set_remap();
-            Ethernet::new_mii(
+            let _ = Ethernet::new_mii(
                 &mut PacketQueue::<1, 1>::new(),
                 p.ETH.reborrow(),
                 p.PA1.reborrow(),
@@ -851,7 +847,7 @@ mod connectivity_line {
         {
             // remap RMII
             reset_afio_registers();
-            Ethernet::new(
+            let _ = Ethernet::new(
                 &mut PacketQueue::<1, 1>::new(),
                 p.ETH.reborrow(),
                 p.PA1.reborrow(),
@@ -872,7 +868,7 @@ mod connectivity_line {
         {
             // remap MII
             reset_afio_registers();
-            Ethernet::new_mii(
+            let _ = Ethernet::new_mii(
                 &mut PacketQueue::<1, 1>::new(),
                 p.ETH.reborrow(),
                 p.PA1.reborrow(),

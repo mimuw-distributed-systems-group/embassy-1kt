@@ -1,5 +1,6 @@
 use core::cmp::{max, min};
 use core::iter::zip;
+use core::mem::DropGuard;
 use core::sync::atomic::AtomicBool;
 use core::sync::atomic::Ordering::Relaxed;
 
@@ -34,6 +35,7 @@ pub struct Control<'a> {
     events: &'a Events,
     ioctl_state: &'a IoctlState,
     secure_network: &'a AtomicBool,
+    started_join: bool,
 }
 
 /// WiFi scan type.
@@ -46,6 +48,25 @@ pub enum ScanType {
     /// Passive scan: the station doesn't transmit any probes, just listens for beacons.
     /// Slower, but uses less power.
     Passive,
+}
+
+/// Options for [`Control::init`].
+#[derive(Clone, Debug)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+#[non_exhaustive]
+pub struct Config {
+    /// The country whose rules the radio follows, from the CLM: the channels and transmit
+    /// power allowed there. Default [`countries::WORLD_WIDE_XX`], under which some channels
+    /// are closed, such as 5 GHz's DFS channels.
+    pub country: countries::Country,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            country: countries::WORLD_WIDE_XX,
+        }
+    }
 }
 
 /// Scan options.
@@ -199,11 +220,13 @@ impl<'a> Control<'a> {
             events: event_sub,
             ioctl_state,
             secure_network,
+            started_join: false,
         }
     }
 
     async fn load_clm(&mut self, clm: &[u8]) {
-        const CHUNK_SIZE: usize = 1024;
+        // The chunk plus its headers must fit the ioctl buffer.
+        const CHUNK_SIZE: usize = crate::ioctl::MAX_IOCTL_LEN - 8 - 12;
 
         debug!("Downloading CLM...");
 
@@ -237,7 +260,7 @@ impl<'a> Control<'a> {
     }
 
     /// Initialize WiFi controller.
-    pub async fn init(&mut self, clm: &[u8]) {
+    pub async fn init(&mut self, clm: &[u8], config: Config) {
         self.load_clm(clm).await;
 
         debug!("Configuring misc stuff...");
@@ -252,7 +275,7 @@ impl<'a> Control<'a> {
         let mac_addr = self.address().await;
         debug!("mac addr: {:02x}", Bytes(&mac_addr));
 
-        let country = countries::WORLD_WIDE_XX;
+        let country = config.country;
         let country_info = CountryInfo {
             country_abbrev: [country.code[0], country.code[1], 0, 0],
             country_code: [country.code[0], country.code[1], 0, 0],
@@ -343,6 +366,11 @@ impl<'a> Control<'a> {
     pub async fn join(&mut self, ssid: &str, options: JoinOptions<'_>) -> Result<(), JoinError> {
         validate_join_options(&options)?;
 
+        if self.started_join {
+            self.leave().await;
+        }
+        self.started_join = true;
+
         self.set_iovar_u32("ampdu_ba_wsize", 8).await;
 
         if options.auth == JoinAuth::Open {
@@ -415,7 +443,11 @@ impl<'a> Control<'a> {
 
         let secure_network = options.auth != JoinAuth::Open;
         self.secure_network.store(secure_network, Relaxed);
-        self.wait_for_join(i, secure_network).await
+        let result = self.wait_for_join(i, secure_network).await;
+        if result.is_ok() {
+            self.started_join = false;
+        }
+        result
     }
 
     async fn wait_for_join(&mut self, i: SsidInfo, secure_network: bool) -> Result<(), JoinError> {
@@ -512,7 +544,33 @@ impl<'a> Control<'a> {
         if auth != ApAuth::Open && (passphrase.len() < MIN_PSK_LEN || passphrase.len() > MAX_PSK_LEN) {
             panic!("Passphrase is too short or too long");
         }
+        self.start_ap_with(ssid, Some(passphrase), auth, channel).await
+    }
 
+    /// Starts a WPA2-PSK access point whose 4-way handshake runs on the host,
+    /// for firmware without an authenticator of its own (no `idauth`, as
+    /// Raspberry Pi's builds for Linux). With such firmware,
+    /// [`Self::start_ap_wpa2`] lets stations associate but never gives them
+    /// keys.
+    ///
+    /// `pmk` is [`crate::wpa2_pmk`] of the passphrase and SSID; it is slow to
+    /// derive, so derive it once. `seed` must be secret and different on every
+    /// start (from a hardware RNG): the handshake nonces and the group key
+    /// come from it.
+    #[cfg(feature = "host-auth")]
+    pub async fn start_ap_wpa2_host_auth(&mut self, ssid: &str, pmk: &[u8; 32], seed: [u8; 32], channel: u8) {
+        let ap_mac = self.address().await;
+        self.ioctl_state.set_host_auth(crate::host_auth::Network {
+            pmk: *pmk,
+            ap_mac,
+            seed,
+        });
+        self.start_ap_with(ssid, None, ApAuth::Wpa2, channel).await
+    }
+
+    /// Starts an access point; `passphrase` is `None` when the host
+    /// authenticates stations.
+    async fn start_ap_with(&mut self, ssid: &str, passphrase: Option<&str>, auth: ApAuth, channel: u8) {
         let (security, mfp, wpa_auth) = match auth {
             ApAuth::Open => (Security::OPEN, MFP_NONE, WPA_AUTH_DISABLED),
             ApAuth::Wpa2 => (Security::WPA2_AES_PSK, MFP_NONE, WPA_AUTH_WPA2_PSK | WPA_AUTH_WPA_PSK),
@@ -526,6 +584,8 @@ impl<'a> Control<'a> {
 
         // Temporarily set wifi down
         self.down().await;
+
+        self.set_iovar_u32x2("bsscfg:sup_wpa", 0, 0).await;
 
         // Turn off APSTA mode
         self.set_iovar_u32("apsta", 0).await;
@@ -562,7 +622,9 @@ impl<'a> Control<'a> {
         // Set WPA authentication
         self.set_iovar_u32x2("bsscfg:wpa_auth", 0, wpa_auth).await;
 
-        if auth != ApAuth::Open {
+        if auth != ApAuth::Open
+            && let Some(passphrase) = passphrase
+        {
             Timer::after_millis(100).await;
 
             match auth {
@@ -576,7 +638,7 @@ impl<'a> Control<'a> {
             }
         }
 
-        // Change mutlicast rate from 1 Mbps to 11 Mbps
+        // Change multicast rate from 1 Mbps to 11 Mbps
         self.set_iovar_u32("2g_mrate", 11000000 / 500000).await;
 
         // Start AP
@@ -727,23 +789,9 @@ impl<'a> Control<'a> {
     }
 
     async fn ioctl_inner(&mut self, kind: IoctlType, cmd: Ioctl, iface: u32, buf: &mut [u8]) -> usize {
-        struct CancelOnDrop<'a>(&'a IoctlState);
-
-        impl CancelOnDrop<'_> {
-            fn defuse(self) {
-                core::mem::forget(self);
-            }
-        }
-
-        impl Drop for CancelOnDrop<'_> {
-            fn drop(&mut self) {
-                self.0.cancel_ioctl();
-            }
-        }
-
-        let ioctl = CancelOnDrop(self.ioctl_state);
-        let resp_len = ioctl.0.do_ioctl(kind, cmd, iface, buf).await;
-        ioctl.defuse();
+        let ioctl = DropGuard::new(self.ioctl_state, |s| s.cancel_ioctl());
+        let resp_len = ioctl.do_ioctl(kind, cmd, iface, buf).await;
+        DropGuard::dismiss(ioctl);
 
         resp_len
     }
@@ -809,16 +857,19 @@ impl<'a> Control<'a> {
 
         self.events.mask.enable(&[Event::ESCAN_RESULT]);
         let subscriber = self.events.queue.subscriber().unwrap();
-        self.set_iovar_v::<256>("escan", scan_params.to_bytes()).await;
-
-        Scanner {
+        // Own scan state before awaiting so Scanner cleans it up on cancellation.
+        let scanner = Scanner {
             subscriber,
             events: self.events,
-        }
+        };
+        self.set_iovar_v::<256>("escan", scan_params.to_bytes()).await;
+
+        scanner
     }
     /// Leave the wifi, with which we are currently associated.
     pub async fn leave(&mut self) {
         self.ioctl(IoctlType::Set, Ioctl::Disassoc, 0, &mut []).await;
+        self.started_join = false;
         info!("Disassociated")
     }
 
@@ -915,15 +966,118 @@ impl Drop for Scanner<'_> {
 }
 
 #[cfg(test)]
-mod tests {
+mod psk_event_tests {
     use core::future::Future;
     use core::pin::pin;
     use core::task::{Context, Poll, Waker};
 
     use super::*;
 
+    fn pending_ioctl(ioctl: &IoctlState, cx: &mut Context<'_>) -> crate::ioctl::PendingIoctl {
+        let mut pending = pin!(ioctl.wait_pending());
+        let Poll::Ready(request) = pending.as_mut().poll(cx) else {
+            panic!("expected a pending ioctl");
+        };
+        request
+    }
+
+    #[test]
+    fn ap_clears_station_supplicant_before_enabling_ap() {
+        for auth in [ApAuth::Open, ApAuth::Wpa2, ApAuth::Wpa3, ApAuth::Wpa2Wpa3] {
+            let mut state: crate::State = crate::State::new();
+            let (runner, _device) = ch::new(&mut state.net.ch, HardwareAddress::Ethernet([0; 6]), crate::MTU);
+            let mut control = Control::new(
+                runner.state_runner(),
+                &state.net.events,
+                &state.ioctl_state,
+                &state.net.secure_network,
+            );
+            let ioctl = &state.ioctl_state;
+            let mut cx = Context::from_waker(Waker::noop());
+            let mut ap = pin!(control.start_ap_with("test-ap", None, auth, 1));
+            let mut supplicant_enabled = true;
+            let mut resets = 0;
+            let mut ap_enabled = false;
+            let mut completed = false;
+            for _ in 0..32 {
+                if ap.as_mut().poll(&mut cx).is_ready() {
+                    assert!(ap_enabled);
+                    assert_eq!(resets, 1);
+                    completed = true;
+                    break;
+                }
+                let request = pending_ioctl(ioctl, &mut cx);
+                assert!(request.kind == IoctlType::Set);
+                assert_eq!(request.iface, 0);
+                {
+                    let data = ioctl.request();
+                    let data = &data[..request.len];
+                    if matches!(request.cmd, Ioctl::SetVar) && data.starts_with(b"bsscfg:sup_wpa\0") {
+                        assert!(!ap_enabled);
+                        assert_eq!(&data[b"bsscfg:sup_wpa\0".len()..], &[0; 8]);
+                        supplicant_enabled = false;
+                        resets += 1;
+                    }
+                    if matches!(request.cmd, Ioctl::SetAp) {
+                        assert_eq!(data, &1u32.to_le_bytes());
+                        assert!(!supplicant_enabled, "station supplicant still enabled at SetAp");
+                        ap_enabled = true;
+                    }
+                }
+                ioctl.ioctl_done(&[]);
+            }
+            assert!(completed, "AP startup did not complete within the ioctl budget");
+            assert!(ioctl.is_idle());
+        }
+    }
+
+    fn poll_to_join_events(
+        mut join: core::pin::Pin<&mut impl Future<Output = Result<(), JoinError>>>,
+        ioctl: &IoctlState,
+        cx: &mut Context<'_>,
+    ) {
+        loop {
+            assert!(join.as_mut().poll(cx).is_pending());
+            let request = pending_ioctl(ioctl, cx);
+            assert!(!matches!(request.cmd, Ioctl::Disassoc));
+            ioctl.ioctl_done(&[]);
+            if matches!(request.cmd, Ioctl::SetSsid) {
+                assert!(join.as_mut().poll(cx).is_pending());
+                return;
+            }
+        }
+    }
+
+    fn publish_event(events: &Events, event_type: Event, status: u32, reason: u32) {
+        events
+            .queue
+            .immediate_publisher()
+            .publish_immediate(events::Message::new(
+                events::Status {
+                    event_type,
+                    status,
+                    reason,
+                },
+                events::Payload::None,
+            ));
+    }
+
+    fn assert_cleanup_before_configuration(
+        mut join: core::pin::Pin<&mut impl Future<Output = Result<(), JoinError>>>,
+        ioctl: &IoctlState,
+        cx: &mut Context<'_>,
+    ) {
+        assert!(join.as_mut().poll(cx).is_pending());
+        assert!(matches!(pending_ioctl(ioctl, cx).cmd, Ioctl::Disassoc));
+        assert!(join.as_mut().poll(cx).is_pending());
+        assert!(pin!(ioctl.wait_pending()).as_mut().poll(cx).is_pending());
+        ioctl.ioctl_done(&[]);
+        assert!(join.as_mut().poll(cx).is_pending());
+        assert!(matches!(pending_ioctl(ioctl, cx).cmd, Ioctl::SetVar));
+    }
+
     fn replay_psk_events(events: &[(u32, u32)]) -> Poll<Result<(), JoinError>> {
-        let mut state = crate::State::new();
+        let mut state: crate::State = crate::State::new();
         let (runner, _device) = ch::new(&mut state.net.ch, HardwareAddress::Ethernet([0; 6]), crate::MTU);
 
         let mut control = Control::new(
@@ -948,6 +1102,7 @@ mod tests {
         state.ioctl_state.ioctl_done(&[]);
         assert!(join.as_mut().poll(&mut cx).is_pending());
 
+        let mut result = Poll::Pending;
         for &(status, reason) in events {
             state
                 .net
@@ -963,14 +1118,14 @@ mod tests {
                     events::Payload::None,
                 ));
 
-            let result = join.as_mut().poll(&mut cx);
+            result = join.as_mut().poll(&mut cx);
 
             if result.is_ready() {
-                return result;
+                break;
             }
         }
 
-        Poll::Pending
+        result
     }
 
     #[test]
@@ -986,5 +1141,224 @@ mod tests {
         assert!(replay_psk_events(&[(4, 0)]).is_pending());
 
         assert!(matches!(replay_psk_events(&[(4, 0), (6, 0)]), Poll::Ready(Ok(()))));
+    }
+
+    #[test]
+    fn cancelled_join_is_cleaned_up_before_retry() {
+        // Cover cancellation before sending configuration, after sending it,
+        // and while waiting for association events.
+        for phase in 0..3 {
+            let mut state: crate::State = crate::State::new();
+            let (runner, _device) = ch::new(&mut state.net.ch, HardwareAddress::Ethernet([0; 6]), crate::MTU);
+            let mut control = Control::new(
+                runner.state_runner(),
+                &state.net.events,
+                &state.ioctl_state,
+                &state.net.secure_network,
+            );
+            let mut cx = Context::from_waker(Waker::noop());
+
+            {
+                let mut join = pin!(control.join("test", JoinOptions::new_open()));
+                if phase == 2 {
+                    poll_to_join_events(join.as_mut(), &state.ioctl_state, &mut cx);
+                } else {
+                    assert!(join.as_mut().poll(&mut cx).is_pending());
+                    if phase == 1 {
+                        pending_ioctl(&state.ioctl_state, &mut cx);
+                    }
+                }
+            }
+
+            // Cancelling retry-entry cleanup must not lose the cleanup obligation.
+            {
+                let mut retry = pin!(control.join("test", JoinOptions::new_open()));
+                assert!(retry.as_mut().poll(&mut cx).is_pending());
+                assert!(matches!(
+                    pending_ioctl(&state.ioctl_state, &mut cx).cmd,
+                    Ioctl::Disassoc
+                ));
+            }
+            let mut retry = pin!(control.join("test", JoinOptions::new_open()));
+            assert_cleanup_before_configuration(retry.as_mut(), &state.ioctl_state, &mut cx);
+        }
+    }
+
+    #[test]
+    fn failed_join_is_cleaned_up_on_retry() {
+        for status in [EStatus::NO_NETWORKS, EStatus::FAIL] {
+            let mut state: crate::State = crate::State::new();
+            let (runner, _device) = ch::new(&mut state.net.ch, HardwareAddress::Ethernet([0; 6]), crate::MTU);
+            let mut control = Control::new(
+                runner.state_runner(),
+                &state.net.events,
+                &state.ioctl_state,
+                &state.net.secure_network,
+            );
+            let mut cx = Context::from_waker(Waker::noop());
+
+            {
+                let mut join = pin!(control.join("test", JoinOptions::new_open()));
+                poll_to_join_events(join.as_mut(), &state.ioctl_state, &mut cx);
+                publish_event(&state.net.events, Event::SET_SSID, status as u32, 0);
+                match (status, join.as_mut().poll(&mut cx)) {
+                    (EStatus::NO_NETWORKS, Poll::Ready(Err(JoinError::NetworkNotFound))) => {}
+                    (EStatus::FAIL, Poll::Ready(Err(JoinError::JoinFailure(code)))) => {
+                        assert_eq!(code, EStatus::FAIL as u8);
+                    }
+                    _ => panic!("join did not return its original failure"),
+                }
+                assert!(state.ioctl_state.is_idle());
+            }
+            let mut retry = pin!(control.join("test", JoinOptions::new_open()));
+            assert_cleanup_before_configuration(retry.as_mut(), &state.ioctl_state, &mut cx);
+        }
+    }
+
+    #[test]
+    fn successful_join_does_not_require_retry_cleanup() {
+        let mut state: crate::State = crate::State::new();
+        let (runner, _device) = ch::new(&mut state.net.ch, HardwareAddress::Ethernet([0; 6]), crate::MTU);
+        let mut control = Control::new(
+            runner.state_runner(),
+            &state.net.events,
+            &state.ioctl_state,
+            &state.net.secure_network,
+        );
+        let mut cx = Context::from_waker(Waker::noop());
+        {
+            let mut join = pin!(control.join("test", JoinOptions::new_open()));
+            poll_to_join_events(join.as_mut(), &state.ioctl_state, &mut cx);
+            publish_event(&state.net.events, Event::SET_SSID, EStatus::SUCCESS as u32, 0);
+            assert!(matches!(join.as_mut().poll(&mut cx), Poll::Ready(Ok(()))));
+        }
+        let mut join = pin!(control.join("test", JoinOptions::new_open()));
+        assert!(join.as_mut().poll(&mut cx).is_pending());
+        assert!(matches!(pending_ioctl(&state.ioctl_state, &mut cx).cmd, Ioctl::SetVar));
+    }
+
+    #[test]
+    fn explicit_leave_clears_cleanup_only_after_completion() {
+        let mut state: crate::State = crate::State::new();
+        let (runner, _device) = ch::new(&mut state.net.ch, HardwareAddress::Ethernet([0; 6]), crate::MTU);
+        let mut control = Control::new(
+            runner.state_runner(),
+            &state.net.events,
+            &state.ioctl_state,
+            &state.net.secure_network,
+        );
+        let mut cx = Context::from_waker(Waker::noop());
+        {
+            let mut join = pin!(control.join("test", JoinOptions::new_open()));
+            assert!(join.as_mut().poll(&mut cx).is_pending());
+        }
+        {
+            let mut leave = pin!(control.leave());
+            assert!(leave.as_mut().poll(&mut cx).is_pending());
+            assert!(matches!(
+                pending_ioctl(&state.ioctl_state, &mut cx).cmd,
+                Ioctl::Disassoc
+            ));
+        }
+        {
+            let mut retry = pin!(control.join("test", JoinOptions::new_open()));
+            assert!(retry.as_mut().poll(&mut cx).is_pending());
+            assert!(matches!(
+                pending_ioctl(&state.ioctl_state, &mut cx).cmd,
+                Ioctl::Disassoc
+            ));
+        }
+        {
+            let mut leave = pin!(control.leave());
+            assert!(leave.as_mut().poll(&mut cx).is_pending());
+            assert!(matches!(
+                pending_ioctl(&state.ioctl_state, &mut cx).cmd,
+                Ioctl::Disassoc
+            ));
+            state.ioctl_state.ioctl_done(&[]);
+            assert!(leave.as_mut().poll(&mut cx).is_ready());
+        }
+        let mut join = pin!(control.join("test", JoinOptions::new_open()));
+        assert!(join.as_mut().poll(&mut cx).is_pending());
+        assert!(matches!(pending_ioctl(&state.ioctl_state, &mut cx).cmd, Ioctl::SetVar));
+    }
+}
+
+#[cfg(test)]
+mod scan_cancellation_tests {
+    use core::future::Future;
+    use core::pin::pin;
+    use core::task::{Context, Poll, Waker};
+
+    use super::*;
+
+    #[test]
+    fn dropping_scan_startup_cleans_events_and_allows_a_fresh_scan() {
+        let mut state: crate::State = crate::State::new();
+        let (runner, _device) = ch::new(&mut state.net.ch, HardwareAddress::Ethernet([0; 6]), crate::MTU);
+        let mut control = Control::new(
+            runner.state_runner(),
+            &state.net.events,
+            &state.ioctl_state,
+            &state.net.secure_network,
+        );
+        let events = &state.net.events;
+        let ioctl = &state.ioctl_state;
+        let mut cx = Context::from_waker(Waker::noop());
+
+        {
+            let mut scan = pin!(control.scan(ScanOptions::default()));
+            assert!(scan.as_mut().poll(&mut cx).is_pending());
+            assert!(events.mask.is_enabled(Event::ESCAN_RESULT));
+            assert!(events.queue.subscriber().is_err());
+            assert!(!ioctl.is_idle());
+            // Drop at the first Pending, before the runner takes the ioctl.
+        }
+
+        assert!(!events.mask.is_enabled(Event::ESCAN_RESULT));
+        assert!(events.queue.subscriber().is_ok());
+        assert!(ioctl.is_idle());
+        assert!(pin!(ioctl.wait_pending()).as_mut().poll(&mut cx).is_pending());
+
+        let mut scanner = {
+            let mut scan = pin!(control.scan(ScanOptions::default()));
+            assert!(scan.as_mut().poll(&mut cx).is_pending());
+            assert!(events.mask.is_enabled(Event::ESCAN_RESULT));
+            assert!(events.queue.subscriber().is_err());
+            let Poll::Ready(request) = pin!(ioctl.wait_pending()).as_mut().poll(&mut cx) else {
+                panic!("expected a pending scan request");
+            };
+            assert!(matches!(request.cmd, Ioctl::SetVar));
+            assert!(request.kind == IoctlType::Set);
+            ioctl.ioctl_done(&[]);
+            let Poll::Ready(scanner) = scan.as_mut().poll(&mut cx) else {
+                panic!("scan startup did not complete");
+            };
+            scanner
+        };
+
+        // Completing startup transfers the cleanup responsibility to Scanner.
+        assert!(events.mask.is_enabled(Event::ESCAN_RESULT));
+        assert!(events.queue.subscriber().is_err());
+        {
+            let mut next = pin!(scanner.next());
+            assert!(next.as_mut().poll(&mut cx).is_pending());
+            events
+                .queue
+                .immediate_publisher()
+                .publish_immediate(events::Message::new(
+                    events::Status {
+                        event_type: Event::ESCAN_RESULT,
+                        status: EStatus::SUCCESS as u32,
+                        reason: 0,
+                    },
+                    events::Payload::None,
+                ));
+            assert!(matches!(next.as_mut().poll(&mut cx), Poll::Ready(None)));
+        }
+        assert!(!events.mask.is_enabled(Event::ESCAN_RESULT));
+        drop(scanner);
+        assert!(events.queue.subscriber().is_ok());
+        assert!(ioctl.is_idle());
     }
 }

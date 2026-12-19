@@ -21,7 +21,7 @@ use super::util;
 use crate::can::enums::{BusError, RefCountOp, TryReadError};
 use crate::gpio::{AfType, OutputType, Pull, Speed};
 use crate::interrupt::typelevel::Interrupt;
-use crate::rcc::{self, RccPeripheral, WakeGuard};
+use crate::rcc::{self, PowerMode, RccPeripheral, WakeGuard};
 use crate::{Peri, interrupt, peripherals};
 
 /// Interrupt handler.
@@ -195,8 +195,8 @@ impl<'d> Can<'d> {
         let info = T::info();
         let regs = &T::info().regs;
 
-        set_as_af!(rx, AfType::input(Pull::None));
-        set_as_af!(tx, AfType::output(OutputType::PushPull, Speed::VeryHigh));
+        set_as_af!(rx, AfType::input(Pull::None)).persist();
+        set_as_af!(tx, AfType::output(OutputType::PushPull, Speed::VeryHigh)).persist();
 
         rcc::enable_and_reset::<T>();
 
@@ -230,15 +230,12 @@ impl<'d> Can<'d> {
             info.sce_interrupt.enable();
         }
 
-        set_as_af!(rx, AfType::input(Pull::None));
-        set_as_af!(tx, AfType::output(OutputType::PushPull, Speed::VeryHigh));
-
         Registers(T::regs()).leave_init_mode();
 
         Self {
             phantom: PhantomData,
             info: InfoRef::new(T::info()),
-            _wake_guard: T::RCC_INFO.wake_guard(),
+            _wake_guard: WakeGuard::new(PowerMode::Sleep),
             periph_clock: T::frequency(),
         }
     }
@@ -307,7 +304,7 @@ impl<'d> Can<'d> {
 
     /// Put the peripheral in sleep mode
     ///
-    /// When the peripherial is in sleep mode, messages can still be queued for transmission
+    /// When the peripheral is in sleep mode, messages can still be queued for transmission
     /// and any previously received messages can be read from the receive FIFOs, however
     /// no messages will be transmitted and no additional messages will be received.
     ///
@@ -1100,25 +1097,21 @@ impl TxMode {
         tsr.tme(Mailbox::Mailbox0.index()) || tsr.tme(Mailbox::Mailbox1.index()) || tsr.tme(Mailbox::Mailbox2.index())
     }
     pub fn on_interrupt<T: Instance>(&self) {
-        T::info().state.lock(|state| {
-            let tx_mode = &state.borrow().tx_mode;
-
-            match tx_mode {
-                TxMode::NonBuffered(waker) => waker.wake(),
-                TxMode::Buffered(buf) => {
-                    while self.buffer_free::<T>() {
-                        match buf.tx_receiver.try_receive() {
-                            Ok(frame) => {
-                                _ = Registers(T::regs()).transmit(&frame);
-                            }
-                            Err(_) => {
-                                break;
-                            }
+        match self {
+            TxMode::NonBuffered(waker) => waker.wake(),
+            TxMode::Buffered(buf) => {
+                while self.buffer_free::<T>() {
+                    match buf.tx_receiver.try_receive() {
+                        Ok(frame) => {
+                            _ = Registers(T::regs()).transmit(&frame);
+                        }
+                        Err(_) => {
+                            break;
                         }
                     }
                 }
             }
-        });
+        }
     }
 
     fn register(&self, arg: &core::task::Waker) {
@@ -1286,17 +1279,18 @@ foreach_peripheral!(
     // CAN1 owns the filter bank and needs to be enabled in order
     // for CAN2 to receive messages.
     (can, CAN1) => {
-        cfg_if::cfg_if! {
-            if #[cfg(all(
+        cfg_select! {
+            all(
                 any(stm32l4, stm32f72x, stm32f73x),
                 not(any(stm32l49x, stm32l4ax))
-            ))] {
+            ) => {
                 // Most L4 devices and some F7 devices use the name "CAN1"
                 // even if there is no "CAN2" peripheral.
                 unsafe impl FilterOwner for peripherals::CAN1 {
                     const NUM_FILTER_BANKS: u8 = 14;
                 }
-            } else {
+            }
+            _ => {
                 unsafe impl FilterOwner for peripherals::CAN1 {
                     const NUM_FILTER_BANKS: u8 = 28;
                 }
