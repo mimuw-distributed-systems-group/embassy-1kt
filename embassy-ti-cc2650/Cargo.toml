@@ -5,7 +5,7 @@ edition = "2024"
 links = "driverlib"
 
 [dependencies]
-cc2650 = { version = "0.1.1" }
+ti-cc2650-pac = { git ="https://github.com/GustawB/ti-cc2650-pac.git", rev ="46bba8d810e4f7603c92412014bc83b4244569c3"}
 cty = "0.2.2"
 embassy-hal-internal = { version = "0.5.0", path = "../embassy-hal-internal", features = ["cortex-m", "prio-bits-3"] }
 embassy-sync = { version = "0.9.0", path = "../embassy-sync" }
@@ -24,7 +24,7 @@ cc = "1.2.60"
 [features]
 default = ["rt"]
 ## Cortex-M runtime (enabled by default)
-rt = ["cc2650/rt"]
+rt = ["ti-cc2650-pac/rt"]
 full_udma_table= []
 defmt = []
 ieee = []
